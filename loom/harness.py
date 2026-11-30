@@ -34,6 +34,11 @@ chats_app = typer.Typer(
     help="See and manage loom's chats: list, read, brief, archive/close, categorize, spawn, send.",
 )
 categories_app = typer.Typer(no_args_is_help=True, add_completion=False, help="loom's sidebar categories.")
+artifact_app = typer.Typer(
+    no_args_is_help=True,
+    add_completion=False,
+    help="Log and find the things a chat produced — HTML reports, published claude.ai artifacts/docs, decks, PDFs, preview URLs.",
+)
 index_app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
@@ -874,6 +879,56 @@ def find_pr(
         print(f"   why: {x['why']}")
     if res.get("narrow_down"):
         print(f"\nto narrow it down: {res['narrow_down']}   (answer with --refine \"…\")")
+
+
+@artifact_app.command("add")
+def artifact_add(
+    ref: str = typer.Argument(..., help="a file path (relative = your worktree) or a URL"),
+    title: str = typer.Option("", "--title", "-t", help="a short name the user will recognise"),
+    note: str = typer.Option("", "--note", "-n", help="one sentence: what it shows / why it exists"),
+    kind: str = typer.Option("", "--kind", "-k", help="html | claude-artifact | doc | slides | sheet | pdf | image | markdown | design | link (default: guessed)"),
+) -> None:
+    """Log something you produced so the user can find it later without searching the conversation.
+
+    Use it for deliverables they may want again — an HTML report, a published claude.ai artifact or doc, a deck/PDF/spreadsheet, a dashboard or
+    preview URL — with a recognisable --title and a --note saying what it shows. Files are copied into loom's artifact store (scratch directories get
+    purged). Not for source code, tests, or throwaway output. Published Artifacts and report-like files are also picked up automatically, but your
+    title and note are what make them findable."""
+    sid = _self_id() or _die("`loom artifact add` only works inside a loom chat (LOOM_CHAT_ID is unset) — it logs the artifact against that chat")
+    r = _api("POST", f"/chats/{sid}/artifacts", body={"ref": ref, "title": title, "description": note, "kind": kind})
+    print(f"logged {r['kind']} artifact #{r['id']}: {r['title']}  → {r['ref']}" + ("  (a durable copy is kept)" if r.get("has_copy") else ""))
+
+
+@artifact_app.command("ls")
+def artifact_ls(
+    query: str = typer.Argument("", help="search the title / description / kind (default: newest)"),
+    chat: str = typer.Option(None, "--chat", "-c", help="only this chat (id / name; `self` = this chat)"),
+    kind: str = typer.Option(None, "--kind", "-k"),
+    limit: int = typer.Option(20, "--limit", "-n"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """List logged artifacts — across all chats by default, newest first, or the best matches for a search. Prints where each one lives
+    (a stored copy's path, or its URL) so you can read or reuse it."""
+    cid = _World().resolve(chat)["id"] if chat else None
+    r = _api("GET", "/artifacts", params={"q": query, "kind": kind, "chat": cid, "limit": limit})
+    rows = r["artifacts"]
+    if as_json:
+        _out_json(rows)
+        return
+    if not rows:
+        print("no artifacts logged yet" + (f" matching '{query}'" if query else ""))
+        return
+    for a in rows:
+        where = a["stored"] if a.get("stored") else a["ref"]
+        print(f"#{a['id']:<4} {a['kind']:<15} {_clip(a['title'], 50):<50}  {a['chat_name'][:28]!r} ({'archived' if a['archived'] else 'active'}, {_ago(a['created'])})")
+        print(f"       {where}" + ("   [missing]" if a.get("missing") else "") + (f"\n       {_clip(a['description'], 160)}" if a.get("description") else ""))
+
+
+@artifact_app.command("rm")
+def artifact_rm(artifact_id: int = typer.Argument(..., help="the #id from `loom artifact ls`")) -> None:
+    """Remove an artifact from the log (its stored copy is deleted; automatic detection won't bring it back)."""
+    _api("DELETE", f"/artifacts/{artifact_id}")
+    print(f"removed #{artifact_id}")
 
 
 @index_app.command("status")

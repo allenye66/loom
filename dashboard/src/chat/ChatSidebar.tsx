@@ -6,6 +6,7 @@ import { PALETTE_KEY_LABEL, WORKING_WITHIN_S } from './shortcuts';
 import { BoardButton } from '../board/BoardButtons';
 import { MuteButton } from '../notify/mute';
 import { NotifyBell } from '../notify/inbox';
+import { openArtifactsModal } from '../artifacts/artifactsStore';
 import { NotesButton } from '../notes/NotesButton';
 import { openFindPr } from '../findpr/findPrStore';
 import { setActiveProjectName } from './activeProject';
@@ -1308,6 +1309,13 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
           className="w-full text-[11px] mono px-2 py-1.5 rounded border border-edge text-muted hover:text-ink inline-flex items-center justify-center gap-1.5"
         >
           ⌕ find a session
+        </button>
+        <button
+          onClick={openArtifactsModal}
+          title="artifacts — HTML reports, published claude.ai artifacts and docs, decks, PDFs and preview links your agents produced, across all chats"
+          className="w-full text-[11px] mono px-2 py-1.5 rounded border border-edge text-muted hover:text-ink inline-flex items-center justify-center gap-1.5"
+        >
+          ▦ artifacts
         </button>
         <NotesButton
           label="✎ all notes"

@@ -6,11 +6,13 @@ import asyncio
 import base64
 import contextlib
 import json
+import mimetypes
 import os
 import re
 import shlex
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -19,6 +21,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Header, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
@@ -35,6 +38,7 @@ from loom.core import (
     manager,
     monitor,
     perf,
+    artifacts,
     prlink,
     prscout,
     sessindex,
@@ -1044,6 +1048,118 @@ def find_pr_poll(job: str) -> dict:
     if j is None:
         raise HTTPException(404, "unknown or expired search")
     return {"phase": j["phase"], "done": j["done"], "error": j["error"], "result": j["result"]}
+
+
+# --- artifacts (D34) --------------------------------------------------------------------------------
+class ArtifactIn(BaseModel):
+    ref: str  # a file path (relative → the chat's worktree) or a URL
+    title: str = ""
+    description: str = ""
+    kind: str = ""
+
+
+_artifact_scanned: dict[str, float] = {}
+
+
+def _chat_row(sid: str) -> dict | None:
+    """Just what a transcript scan needs, without listing every chat."""
+    ov = sessions.get_overlay(sid) or {}
+    p = sessions._find_transcript(sid)
+    return {"id": sid, "agent": ov.get("agent") or "claude", "cwd": _chat_cwd(sid), "size": p.stat().st_size if p and p.exists() else 0,
+            "last_active": p.stat().st_mtime if p and p.exists() else 0}
+
+
+@router.get("/chats/{sid}/artifacts")
+async def chat_artifacts(sid: str, scan: bool = False) -> dict:
+    """The artifacts logged for a chat, newest first. `scan=true` first looks for new ones in its transcript (incremental, throttled)."""
+    sid = sessions.canonical_id(sid)
+    if scan and time.monotonic() - _artifact_scanned.get(sid, 0) > 8:
+        _artifact_scanned[sid] = time.monotonic()
+        chat = await run_in_threadpool(_chat_row, sid)
+        if chat:
+            await run_in_threadpool(artifacts.scan_chat, chat)
+    return {"artifacts": await run_in_threadpool(artifacts.list_chat, sid)}
+
+
+@router.post("/chats/{sid}/artifacts")
+async def add_chat_artifact(sid: str, body: ArtifactIn, x_loom_chat: str | None = Header(None)) -> dict:
+    """Log an artifact against a chat: from an agent (`loom artifact add`, which carries X-Loom-Chat) or from the dashboard."""
+    sid = sessions.canonical_id(sid)
+    await run_in_threadpool(_known_chat, sid)
+    try:
+        return await run_in_threadpool(lambda: artifacts.add(sid, body.ref, title=body.title, description=body.description, kind=body.kind,
+                                                             source="agent" if x_loom_chat else "user", cwd=_chat_cwd(sid)))
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+def _with_chat(rows: list[dict]) -> list[dict]:
+    chats = {c["id"]: c for c in sessions.list_chats(scope="all", tab="all")}
+    out = []
+    for r in rows:
+        c = chats.get(r["chat_id"]) or {}
+        out.append({**r, "chat_name": c.get("name") or c.get("display_title") or r["chat_id"][:8], "repo": c.get("repo"), "archived": bool(c.get("archived")),
+                    "cwd": c.get("cwd"), "agent": c.get("agent"), "mode": c.get("mode"), "chat_known": bool(c)})
+    return out
+
+
+@router.get("/artifacts")
+async def list_artifacts(q: str = "", kind: str | None = None, chat: str | None = None, project: str | None = None, limit: int = 300) -> dict:
+    """Every artifact, newest first — or the best matches for free text `q` — with the chat that made each. Filter by kind / chat / project."""
+    rows = await run_in_threadpool(lambda: artifacts.search(q, kind=kind, limit=1000))
+    if chat:
+        cid = sessions.canonical_id(chat)
+        rows = [r for r in rows if r["chat_id"] == cid]
+    out = await run_in_threadpool(_with_chat, rows)
+    if project:
+        out = [r for r in out if r["repo"] == project]
+    return {"artifacts": out[:limit], "stats": artifacts.stats(), "counts": artifacts.counts()}
+
+
+@router.delete("/artifacts/{artifact_id}")
+async def delete_artifact(artifact_id: int) -> dict:
+    if not await run_in_threadpool(artifacts.remove, artifact_id):
+        raise HTTPException(404, "no such artifact")
+    return {"ok": True}
+
+
+_INLINE_TEXT = {".md": "text/plain", ".json": "text/plain", ".csv": "text/plain", ".txt": "text/plain"}
+
+
+@router.get("/artifacts/{artifact_id}/file")
+async def artifact_file(artifact_id: int, download: bool = False):
+    """A file artifact's stored copy. Served only by id from ~/.loom/artifacts/ (never an arbitrary path) and sandboxed — an agent-written HTML page
+    can run its scripts but gets an opaque origin, so it can't touch loom's API."""
+    a = await run_in_threadpool(artifacts.get, artifact_id)
+    if not a or a["hidden"] or a["ref_type"] != "file" or not a["stored"] or not Path(a["stored"]).is_file():
+        raise HTTPException(404, "no stored copy of that artifact")
+    p = Path(a["stored"])
+    if artifacts.STORE.resolve() not in p.resolve().parents:
+        raise HTTPException(404, "no stored copy of that artifact")
+    ext = p.suffix.lower()
+    media = _INLINE_TEXT.get(ext) or mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+    headers = {"X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"}
+    if ext in (".html", ".htm", ".svg", ".xml"):
+        headers["Content-Security-Policy"] = "sandbox allow-scripts allow-popups allow-forms allow-downloads"
+    inline = ext in (".html", ".htm", ".svg", ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp") or ext in _INLINE_TEXT
+    headers["Content-Disposition"] = f'{"inline" if inline and not download else "attachment"}; filename="{p.name}"'
+    return FileResponse(p, media_type=media, headers=headers)
+
+
+@router.post("/artifacts/{artifact_id}/open")
+async def open_artifact(artifact_id: int, reveal: bool = False) -> dict:
+    """Open the file with the machine's default app (or reveal it in Finder). macOS/Linux; the dashboard is on this machine."""
+    a = await run_in_threadpool(artifacts.get, artifact_id)
+    if not a or a["hidden"] or a["ref_type"] != "file":
+        raise HTTPException(404, "no such file artifact")
+    target = a["ref"] if Path(a["ref"]).exists() else a["stored"]
+    if not target or not Path(target).exists():
+        raise HTTPException(404, "the file is gone and no copy was kept")
+    if not reveal and not artifacts.openable(target):
+        raise HTTPException(400, "loom only opens document-like files (html, pdf, office, images…) — use reveal to find this one in Finder")
+    cmd = (["open", "-R", target] if reveal else ["open", target]) if sys.platform == "darwin" else ["xdg-open", str(Path(target).parent if reveal else target)]
+    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # noqa: S603
+    return {"ok": True, "path": target}
 
 
 @router.get("/index/status")

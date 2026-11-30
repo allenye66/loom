@@ -20,6 +20,7 @@ compressed conversation timeline (not tool output), the same input as the status
 
 from __future__ import annotations
 
+import contextlib
 import heapq
 import json
 import os
@@ -30,7 +31,7 @@ from collections import Counter, deque
 from datetime import date, datetime
 from pathlib import Path
 
-from loom.core import briefs, db, sessions
+from loom.core import artifacts, briefs, db, sessions
 
 DAILY_CAP = int(os.environ.get("LOOM_INDEX_DAILY", "200"))
 ENABLED = os.environ.get("LOOM_INDEXER", "1") != "0"
@@ -43,6 +44,7 @@ RETRY_S = 1800            # after a failed summary
 TICK_S = 45
 START_DELAY_S = 90
 FACTS_PER_TICK = 6
+ARTIFACT_SCANS_PER_TICK = 4  # transcripts read for artifacts per pass (free; incremental from a saved offset)
 BUSY_TICK_S = 3           # while there's facts work waiting
 AFTER_SUMMARY_S = 15      # breathing room after each Haiku call (≈4 a minute at most)
 INPUT_HEAD, INPUT_TAIL = 9_000, 27_000   # chars of compressed timeline sent to Haiku
@@ -328,8 +330,11 @@ SUMMARY_SCHEMA = {
         "goal": {"type": "string"}, "summary": {"type": "string"},
         "keywords": {"type": "array", "items": {"type": "string"}}, "done": {"type": "array", "items": {"type": "string"}},
         "outcome": {"type": "string", "enum": ["shipped", "in progress", "abandoned", "exploration", "unclear"]},
+        "artifacts": {"type": "array", "items": {"type": "object", "properties": {
+            "ref": {"type": "string"}, "title": {"type": "string"}, "description": {"type": "string"},
+            "kind": {"type": "string", "enum": sorted(artifacts.KINDS)}}, "required": ["ref", "title"]}},
     },
-    "required": ["goal", "summary", "keywords", "done", "outcome"],
+    "required": ["goal", "summary", "keywords", "done", "outcome", "artifacts"],
 }
 SUMMARY_PROMPT = """You index one coding-agent session so the developer can find it again months later from a vague memory. The user \
 message has FACTS pulled from the session's tool calls (commit messages, PR titles, files edited) and a compressed TIMELINE of the \
@@ -337,7 +342,10 @@ conversation (head and tail; the middle may be omitted). Write: `goal` — what 
 sentences on what was actually built, fixed, decided or learned, with concrete nouns (feature names, UI elements, pages, file/module names, \
 bugs); `keywords` — up to 15 lowercase search terms someone might later remember this by, INCLUDING synonyms and likely wording (e.g. button → \
 btn, cta; modal → dialog, popup) and domain terms; `done` — up to 8 short bullets of concrete things completed; `outcome` — shipped (merged / \
-delivered), in progress, abandoned, exploration, or unclear. Be specific, not generic; never invent what the transcript doesn't show."""
+delivered), in progress, abandoned, exploration, or unclear; `artifacts` — deliverables the agent produced for the developer to look at or share, \
+NOT source code: HTML reports/mockups, PDFs, decks, spreadsheets, published claude.ai artifact or doc URLs, preview/dashboard URLs, design links. `ref` \
+must be the exact file path or URL as written in the timeline (never guess one), `title` a name the developer would recognise, `description` what it \
+shows; [] when there are none. Be specific, not generic; never invent what the transcript doesn't show."""
 
 
 def _timeline_text(path: Path) -> str:
@@ -389,6 +397,8 @@ def summarize(chat: dict) -> bool:
             "files edited: " + ", ".join(facts.get("files", [])[:15]), "branch: " + str(chat.get("branch") or "?")])
         out, meta = _haiku(f"FACTS:\n{facts_txt}\n\nTIMELINE:\n{_timeline_text(p)}")
         _write(chat, summary=out, src_size=size, cost=float((meta or {}).get("cost_usd") or 0))
+        with contextlib.suppress(Exception):  # the claims are a bonus: a bad one must never fail the summary
+            artifacts.add_from_summary(chat, out.get("artifacts") or [], p)
         return True
     except Exception as e:  # noqa: BLE001
         _write(chat, error=str(e))
@@ -449,6 +459,11 @@ def tick() -> dict:
         except Exception as e:  # noqa: BLE001
             _state["last_error"] = f"facts {c['id'][:8]}: {e}"[:200]
             _write(c, facts={}, facts_size=-1)  # don't retry a transcript that can't be read every tick
+    # 1b) artifacts in transcripts that grew — free, incremental
+    try:
+        did["artifacts"], did["scanned"] = artifacts.scan_pending(chats, ARTIFACT_SCANS_PER_TICK)
+    except Exception as e:  # noqa: BLE001
+        _state["last_error"] = f"artifacts: {e}"[:200]
     # 2) a Haiku summary
     if not is_paused() and _today_used() < DAILY_CAP and now >= float(meta_get("backoff_until", "0") or 0):
         rows = _all_index_rows()
@@ -490,7 +505,7 @@ def _run() -> None:
         except Exception as e:  # noqa: BLE001 — the worker must outlive any one bad session
             _state["last_error"] = str(e)[:200]
         # keep moving while there's a backlog, but gently: a pause after every Haiku call, a short one between fact batches
-        _stop.wait(AFTER_SUMMARY_S if did.get("summarized") else BUSY_TICK_S if did.get("facts") else TICK_S)
+        _stop.wait(AFTER_SUMMARY_S if did.get("summarized") else BUSY_TICK_S if (did.get("facts") or did.get("scanned")) else TICK_S)
 
 
 def start() -> None:

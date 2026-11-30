@@ -30,7 +30,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 
-from loom.core import briefs, github, repos, sessindex, sessions
+from loom.core import artifacts, briefs, github, repos, sessindex, sessions
 
 DEFAULT_DAYS = 45
 WIDEN_FACTOR = 3                 # nothing found → look this much further back, once
@@ -276,6 +276,11 @@ def search(query: str, history: list[str] | None = None, *, days: int | None = N
         since, until = today - timedelta(days=DEFAULT_DAYS), None
 
     fts = sessindex.search(terms, limit=80)  # first pass: full-text over every indexed session's summary, facts and title
+    art = artifacts.search_chats(terms, limit=30)  # …and over the titles/notes of what sessions produced ("the churn report")
+    if art:
+        top = max(fts.values(), default=1.0)
+        for cid in art:
+            fts[cid] = max(fts.get(cid, 0.0), top * 0.9)
     widened = False
     for attempt in (0, 1):
         progress("reading your PRs from GitHub…")
@@ -337,7 +342,7 @@ def search(query: str, history: list[str] | None = None, *, days: int | None = N
             out_s.append(_suggestion(c, s.get("confidence") or "low", s.get("why") or why.get(c["id"], "")))
     if not out_s:
         out_s = [_suggestion(c, "low", why.get(c["id"], "matched your keywords")) for c in short[:MAX_SUGGESTIONS]]
-    return {"suggestions": out_s[:MAX_SUGGESTIONS], "narrow_down": (verdict.get("narrow_down") or "").strip(), "searched": searched, "notes": notes}
+    return {"suggestions": out_s[:MAX_SUGGESTIONS], "narrow_down": (verdict.get("narrow_down") or "").strip().strip("\"'“”‘’").strip(), "searched": searched, "notes": notes}
 
 
 # --- candidates ------------------------------------------------------------------------------
@@ -407,9 +412,11 @@ def _chat_line(c: dict, detail: bool = True) -> str:
     head = (f'chat "{_clip(c.get("display_title"), 70)}" ({"archived" if c.get("archived") else "active"}, {c.get("repo") or "?"}, '
             f'last active {_day(c.get("last_active"))}, branch {c.get("branch") or "?"}, PRs: {prs})')
     ix = sessindex.get(c["id"]) if detail else None
+    arts = artifacts.list_chat(c["id"])[:3] if detail else []
+    produced = (" | produced: " + "; ".join(f'{a["kind"]} "{_clip(a["title"], 50)}"' for a in arts)) if arts else ""
     if not ix or not (ix.get("summary") or ix.get("facts")):
         g = _clip(_brief_goal(c["id"]), 160) if detail else ""
-        return head + (f' | first prompt: "{_clip(c.get("first_prompt"), 140)}"' if c.get("first_prompt") else "") + (f' | goal: "{g}"' if g else "")
+        return head + (f' | first prompt: "{_clip(c.get("first_prompt"), 140)}"' if c.get("first_prompt") else "") + (f' | goal: "{g}"' if g else "") + produced
     f = ix.get("facts") or {}
     out = [head]
     if ix.get("summary"):
@@ -424,7 +431,7 @@ def _chat_line(c: dict, detail: bool = True) -> str:
         out.append("commits: " + "; ".join(_clip(m, 80) for m in f["commits"][:3]))
     if f.get("files"):
         out.append("files: " + ", ".join(f["files"][:4]))
-    return " | ".join(out)
+    return " | ".join(out) + produced
 
 
 def _rank_input(text: str, cands: list[dict]) -> str:
@@ -501,6 +508,7 @@ def _suggestion(c: dict, confidence: str, why: str) -> dict:
                       "cwd": x.get("cwd"), "mode": x.get("mode"), "indexed": bool(ix.get("summary")),
                       "goal": ix.get("goal") or "", "summary": ix.get("summary") or "", "outcome": ix.get("outcome") or "",
                       "keywords": (ix.get("keywords") or "").split()[:8],
+                      "artifacts": [{"id": a["id"], "kind": a["kind"], "title": a["title"], "ref_type": a["ref_type"], "ref": a["ref"]} for a in artifacts.list_chat(x["id"])[:3]],
                       "snippets": [{"ts": s.get("ts"), "role": s.get("role"), "text": s.get("text")} for s in (x.get("_snips") or [])[:2]]})
     pr = None
     if c["pr"]:

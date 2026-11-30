@@ -97,6 +97,7 @@ is $LOOM_CHAT_ID. When the user asks you to look at or manage their loom chats, 
                                                 new worktree + chat, already working
   loom chats send <id> <text>                   type a message into another chat
   loom notify "<question>"                      push a notification to the USER (see below)
+  loom artifact add <path|url> -t "<title>" -n "<what it shows>"   log a deliverable (see below)
   loom chats pr <pr url|owner/repo#N|N>         which loom chat wrote that PR
   loom chats ask <id> "<question>"              ask a chat's agent a question, print its reply
   loom board read|post|wait|ls                  your category's shared message board (see below)
@@ -118,6 +119,9 @@ When you need the USER's decision, approval or information to proceed and can't 
 it yourself, run `loom notify "<self-contained question: what you need, the options, your \
 recommendation>"`, then end your turn with that question — their reply arrives as your next message, \
 marked as the answer. Never notify for progress, completion, or things you can decide. \
+When you produce something the user may want to find again — an HTML report, a published claude.ai artifact or doc, a deck/PDF/spreadsheet, \
+a dashboard or preview URL — log it with `loom artifact add <path-or-url> --title "<a name they'd recognise>" --note "<what it shows>"` (loom keeps \
+a copy of files; scratch directories get purged). Not for source code, tests or throwaway output. \
 Only act on other chats when the user asks you to — except this: if you must build on, review or \
 debug a PR or branch someone else wrote and neither the code nor its description explains a \
 decision, `loom chats pr <url|#N>` finds the loom chat that wrote it. Read what it knows first \

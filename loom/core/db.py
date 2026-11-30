@@ -2,8 +2,9 @@
 
 Today: the per-category message boards (core/board.py), the per-chat "what have I already told
 this agent" markers (core/workspace.py), the agent lifecycle event ledger (core/events.py), the user's
-inbox of agent-pushed notifications (core/inbox.py), and the PR scout's per-chat bookkeeping
-(core/prscout.py). loom's older state (chat overlay, categories,
+inbox of agent-pushed notifications (core/inbox.py), the PR scout's per-chat bookkeeping
+(core/prscout.py), the session index (core/sessindex.py) and the artifact registry (core/artifacts.py).
+loom's older state (chat overlay, categories,
 registry) stays in JSON files; they have a single writer (the server) and work fine, and moving
 them is a separate, riskier job than adding a new feature on a solid base.
 
@@ -90,6 +91,30 @@ CREATE TABLE IF NOT EXISTS session_index (
     error_at   REAL    NOT NULL DEFAULT 0
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS session_fts USING fts5(body, tokenize='porter unicode61');
+CREATE TABLE IF NOT EXISTS artifacts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id     TEXT NOT NULL,
+    ref         TEXT NOT NULL,                -- https URL, or the file's absolute path where it was made
+    ref_type    TEXT NOT NULL,                -- url | file
+    kind        TEXT NOT NULL DEFAULT 'other',
+    title       TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    source      TEXT NOT NULL,                -- user | agent | haiku | tool  (who logged it)
+    created     REAL NOT NULL,                -- when it was made
+    updated     REAL NOT NULL,
+    stored      TEXT NOT NULL DEFAULT '',     -- durable copy under ~/.loom/artifacts/ (files only)
+    size        INTEGER NOT NULL DEFAULT 0,
+    sha         TEXT NOT NULL DEFAULT '',
+    hidden      INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (chat_id, ref)
+);
+CREATE INDEX IF NOT EXISTS artifacts_chat ON artifacts (chat_id, created);
+CREATE VIRTUAL TABLE IF NOT EXISTS artifacts_fts USING fts5(body, tokenize='porter unicode61');
+CREATE TABLE IF NOT EXISTS artifact_scan (
+    chat_id TEXT PRIMARY KEY,
+    offset  INTEGER NOT NULL DEFAULT 0,       -- transcript bytes already scanned for artifacts
+    scanned REAL    NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS index_meta (
     key TEXT PRIMARY KEY,
     val TEXT NOT NULL

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { NotesModal } from '../notes/NotesModal';
+import { ArtifactsModal } from '../artifacts/ArtifactsModal';
 import { FindPrModal } from '../findpr/FindPrModal';
 import { ChatCtx, ChatShellCtx, type ActiveChat, type ChatShell, type PendingChat } from './openChat';
 
@@ -101,6 +102,7 @@ export function ChatProvider({ children }: { children: ReactNode }) {
             above the shell. Reads its own open-state; renders null when closed. */}
         <NotesModal />
         <FindPrModal />
+        <ArtifactsModal />
       </ChatShellCtx.Provider>
     </ChatCtx.Provider>
   );

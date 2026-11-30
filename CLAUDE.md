@@ -127,6 +127,10 @@ Full code map + data flow + the WS protocol: **`docs/ARCHITECTURE.md`**.
 - **Find a session** (D31/D33) — the sidebar's "⌕ find a session" (or `loom find "<description>"`): describe work you did (what it did, roughly when)
   and Haiku searches a background-built **session index** (per-session facts + Haiku summaries in SQLite, full-text) plus your PRs on GitHub, then checks the
   finalists' raw logs for quotable evidence — archived chats included. The index fills itself in the background (cheap, capped, pausable: `loom index`).
+- **Artifacts** (D34) — what a chat *produced* (HTML reports, published claude.ai artifacts/docs, decks, PDFs, preview URLs) is logged per chat so you can find it
+  without searching the conversation: agents run `loom artifact add <path|url> -t … -n …`, loom finds published Artifacts / report-like files in the transcript on its own,
+  and the Haiku session summary (D33) adds verified claims. Files get a durable copy in `~/.loom/artifacts/` (served sandboxed, by id). The chat header's `▦ N` opens a
+  per-chat drawer; the sidebar's "▦ artifacts" searches across all chats; Find a session matches on them too.
 - **PR scout** (D29) — while you're on a chat, a per-minute scan links PRs the transcript scraper missed (branch→PR
   via `gh`, plus a gated Haiku read of the conversation).
 - **PR → author agent** (D27) — `loom chats pr <url|#N>` finds the loom chat that wrote a PR (created / pinned /

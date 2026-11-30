@@ -8,6 +8,8 @@ import { InlineRename, useRenameChat } from '../chat/InlineRename';
 import { PrBadges } from '../components/PrBadges';
 import { Spinner } from '../components/Spinner';
 import { ServiceLogsPanel, useLogsPanel } from '../components/ServiceLogsPanel';
+import { ArtifactsPanel } from '../artifacts/ArtifactsPanel';
+import { useChatArtifacts } from '../artifacts/artifactsApi';
 import { NotesPanel } from '../notes/NotesPanel';
 import { useNote } from '../notes/notesStore';
 import { STATUS_TONE, StatusPanel } from '../status/StatusPanel';
@@ -459,6 +461,10 @@ export function TerminalView({
   // 10 min of new work); closed → the header dot just reads the cached brief.
   const [statusOpen, setStatusOpen] = usePersistedFlag('loom.statusPanelOpen');
   const { data: brief } = useBrief(resume, statusOpen);
+  // Artifacts drawer (HTML reports, published artifacts/docs, decks…) — the header badge reads the cached list.
+  const [artifactsOpen, setArtifactsOpen] = usePersistedFlag('loom.artifactsPanelOpen');
+  const { data: artifactList } = useChatArtifacts(resume, false);
+  const nArtifacts = artifactList?.length ?? 0;
   const briefTone = brief?.brief ? STATUS_TONE[brief.brief.status]?.dot : undefined;
 
   useEffect(() => {
@@ -949,6 +955,18 @@ export function TerminalView({
             )}
             {resume && (
               <button
+                onClick={() => setArtifactsOpen((v) => !v)}
+                title={`artifacts${nArtifacts ? ` (${nArtifacts})` : ''}: HTML reports, published claude.ai artifacts and docs, decks and links this chat produced`}
+                className={`text-[11px] mono border rounded px-2 py-0.5 shrink-0 inline-flex items-center gap-1.5 ${
+                  artifactsOpen ? 'border-accent-dim text-accent bg-accent/10' : 'border-edge text-muted hover:text-ink'
+                }`}
+              >
+                <span className={nArtifacts ? 'text-accent' : 'text-muted/60'}>▦</span>
+                {nArtifacts > 0 && <span className="leading-none">{nArtifacts}</span>}
+              </button>
+            )}
+            {resume && (
+              <button
                 onClick={() => setNotesOpen((v) => !v)}
                 title="notes for this chat (saved to this browser)"
                 className={`text-[11px] mono border rounded px-2 py-0.5 shrink-0 inline-flex items-center gap-1.5 ${
@@ -1056,14 +1074,21 @@ export function TerminalView({
               </div>
             )}
           </div>
-          {resume && (statusOpen || notesOpen) && (
-            <div className={`${statusOpen ? 'w-96' : 'w-80'} shrink-0 border-l border-edge flex flex-col min-h-0`}>
+          {resume && (statusOpen || artifactsOpen || notesOpen) && (
+            <div className={`${statusOpen || artifactsOpen ? 'w-96' : 'w-80'} shrink-0 border-l border-edge flex flex-col min-h-0`}>
               {statusOpen && (
                 <StatusPanel
                   chatId={resume}
                   state={brief}
                   onClose={() => setStatusOpen(false)}
-                  className={notesOpen ? 'flex-[3]' : 'flex-1'}
+                  className={artifactsOpen || notesOpen ? 'flex-[3]' : 'flex-1'}
+                />
+              )}
+              {artifactsOpen && (
+                <ArtifactsPanel
+                  chatId={resume}
+                  onClose={() => setArtifactsOpen(false)}
+                  className={`${statusOpen || notesOpen ? 'flex-[3]' : 'flex-1'}${statusOpen ? ' border-t border-edge' : ''}`}
                 />
               )}
               {notesOpen && (
@@ -1071,7 +1096,7 @@ export function TerminalView({
                   chatId={resume}
                   meta={{ title: title ?? liveAgent ?? resume.slice(0, 8), cwd, agent: liveAgent ?? agent ?? undefined }}
                   onClose={() => setNotesOpen(false)}
-                  className={statusOpen ? 'flex-[2] border-t border-edge' : 'flex-1'}
+                  className={statusOpen || artifactsOpen ? 'flex-[2] border-t border-edge' : 'flex-1'}
                 />
               )}
             </div>

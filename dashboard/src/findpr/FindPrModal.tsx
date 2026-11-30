@@ -4,6 +4,7 @@ import { useOpenChat } from '../chat/openChat';
 import { useActiveProjectName } from '../chat/activeProject';
 import { Spinner } from '../components/Spinner';
 import { toast } from '../ui/toast';
+import { kindOf } from '../artifacts/artifactsApi';
 import { closeFindPr, useFindPrOpen } from './findPrStore';
 
 /** "Find a session": describe work you did — what it did, roughly when — and Haiku searches an index of your sessions (summaries, commits,
@@ -25,6 +26,7 @@ type Chat = {
   summary?: string;
   keywords?: string[];
   snippets?: Snippet[];
+  artifacts?: { id: number; kind: string; title: string; ref_type: 'url' | 'file'; ref: string }[];
 };
 type IndexStatus = { enabled: boolean; paused: boolean; total: number; indexed: number; summarized: number; today: number; cap: number; running?: string | null; cost_usd: number; backoff: boolean; last_error?: string };
 type PrInfo = { key?: string | null; repo?: string; number: number; title?: string | null; url?: string | null; state?: string | null; branch?: string | null; created?: number | null; merged?: number | null; additions?: number | null; deletions?: number | null; files?: number | null };
@@ -243,6 +245,24 @@ export function FindPrModal() {
                     {c.snippets?.[0] && (
                       <div className="text-[11px] text-muted/80 border-l-2 border-edge pl-2 leading-snug break-words italic">
                         “{c.snippets[0].text}”{c.snippets[0].ts ? <span className="not-italic mono text-[10px] ml-1.5">{String(c.snippets[0].ts).slice(0, 10)}</span> : null}
+                      </div>
+                    )}
+                    {!!c.artifacts?.length && (
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                        <span className="text-[10px] mono text-muted">produced</span>
+                        {c.artifacts.map((a) => (
+                          <a
+                            key={a.id}
+                            href={a.ref_type === 'url' ? a.ref : `/api/artifacts/${a.id}/file`}
+                            target="_blank"
+                            rel="noreferrer"
+                            title={a.ref}
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-edge text-ink/90 hover:text-accent max-w-[16rem]"
+                          >
+                            <span className="text-[10px] mono text-muted">{kindOf(a.kind).label}</span>
+                            <span className="truncate">{a.title}</span>
+                          </a>
+                        ))}
                       </div>
                     )}
                     {!c.indexed && c.id && <div className="text-[10px] mono text-muted/60">not summarized yet — matched on its title, first prompt, commits and files</div>}

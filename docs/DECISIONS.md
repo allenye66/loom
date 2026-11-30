@@ -617,6 +617,39 @@ in `loom.db` (`session_index` + an FTS5 table `session_fts`, porter-stemmed, bm2
 - Verified: unit suite (facts, FTS, stemming, worker policies, caps, backoff, regrowth, log excerpts, index-first find), real Haiku on six sessions with meaningless
   titles found from vague descriptions (4/4), and a real-browser run (PR + session, session-only, status line, paused/off states).
 
+## D34 — An artifact registry: find what a chat *produced* without searching the conversation (2026-11-30)
+An agent's real output is often not the diff but a thing you look at: an HTML report, a published claude.ai artifact or doc, a deck, a PDF, a preview URL.
+Weeks later you remember "the churn report from that chat" and not where it went — and agents write reports into scratch directories that get purged. Like PRs,
+artifacts are now logged against the chat that made them (`core/artifacts.py`; `loom.db` tables `artifacts` + FTS5 `artifacts_fts`, `artifact_scan`):
+- **Four sources, best wins when they overlap** (user > agent > haiku > tool; a lower source never overwrites a better title/note):
+  **user** — "+ add" in the chat's panel (paste a URL or path); **agent** — `loom artifact add <path|url> -t "<title>" -n "<what it shows>"` (the `<loom-harness>`
+  note asks agents to log deliverables, and not source code/throwaway output); **tool** — found for free in the transcript: an `Artifact` publish (with the
+  claude.ai URL its *result* carries — a failed publish logs nothing), the claude-artifacts MCP publish, a Claude Docs create, `Write` of a pdf/pptx/docx/xlsx, `Write` of an
+  html that is outside the worktree or report-named inside it, and Bash `open <file>` / `cat > file.html` (only if the file exists — `open /path/to/report.html` in a
+  how-to must not create a row). Component/partial html (`*.page.html`, `*.dc.html`, `*.tmpl.html`) and anything under `src/`, `components/`… is a build input, not a
+  deliverable. Scanned incrementally from a saved byte offset (a half-written line or an unanswered publish holds the offset back); measured on 400 real transcripts (5.5 GB):
+  ~30-45 s total cold, slowest single transcript 1.5 s (142 MB), 106 candidates in 54 chats; **haiku** — the session-summary pass (D33) also lists deliverables, and
+  each claim is **verified** (a URL must appear in the transcript; a file must exist or be named in it; source code and credentials are refused) before it's kept.
+  A file name offered as a title never replaces the file's own `<title>`.
+- **Durable copy.** Every file is copied (≤ 25 MB, re-copied when it changes) to `~/.loom/artifacts/<id>/`, because the original is usually in a scratch dir that vanishes;
+  the registry says when "original deleted — copy kept". URLs are just stored. Credential-looking paths (`.env`, `.ssh`, `*.pem`…) are never logged or copied.
+- **Serving is sandboxed and by id only.** `GET /api/artifacts/{id}/file` reads only the stored copy (a row pointing outside the store 404s) and sends HTML/SVG with
+  `Content-Security-Policy: sandbox` (no `allow-same-origin`): an agent-written page runs its scripts but has an opaque origin, no storage, and can't call loom's API
+  (verified in a real browser). "open original" / "reveal" use the OS opener and are limited to document-like extensions — a click must never launch a `.command`/`.app`
+  an agent chose to log (reveal-in-Finder is always allowed).
+- **Where it shows.** The chat header's compact `▦ N` toggle opens a drawer (beside status and notes): newest first, open / go to chat / open original / reveal / copy /
+  remove (removing hides it so detection won't bring it back; the agent or you re-logging it does). The sidebar's "▦ artifacts" opens a cross-chat finder (search titles and
+  notes, filter by kind and project, archived chats included, jump to the chat). **Find a session** (D33) also searches artifact titles/notes and shows "produced: …" chips, and the
+  ranker sees them even for sessions with no index row. CLI: `loom artifact add|ls|rm`; API: `/api/chats/{id}/artifacts`, `/api/artifacts[?q=&kind=&chat=&project=]`.
+- **Cost.** The transcript scan is free. The Haiku part rides the existing per-session summary call (one extra field; no new calls). With `LOOM_INDEXER=0` the worker doesn't run, so
+  only the open-panel scan, `loom artifact add` and "+ add" feed the registry.
+- Limits: files are stored singly (an HTML page's relative images/CSS aren't copied — "open original" while it exists); only Claude transcripts are scanned (codex/grok rely on
+  `loom artifact add`); a deliverable made by a script's own `open` of a file the agent never mentions isn't seen; a plain `.md` write isn't treated as a deliverable.
+- Verified: unit suite (classification, merge priority, copies, FTS, scanner incl. partial lines / unanswered publishes / orphan publishes, Bash patterns, scan scheduling,
+  claim verification, endpoints incl. the sandbox headers, the path-escape guard and the open allowlist), real Haiku on a synthetic session (found the html, pdf and published
+  URL, merged with the scanner's rows, invented nothing), the real `loom artifact add` CLI against an isolated server, and a real-browser run (finder, search, kind filter,
+  per-chat panel, add / error toast / remove, sandboxed HTML, and Find a session with "produced" chips).
+
 ## Non-goals
 Rebuilding the agent/session-orchestration commodity layer; running a target repo's
 DB migrations (human-only); remote/multi-machine (local-only); per-worktree dev DBs (D2).

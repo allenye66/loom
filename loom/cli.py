@@ -32,6 +32,7 @@ app.command("notify")(harness.notify)
 app.command("find-pr")(harness.find_pr)
 app.command("find")(harness.find_pr)  # same thing — it finds sessions as well as PRs
 app.add_typer(harness.index_app, name="index")
+app.add_typer(harness.artifact_app, name="artifact")
 
 
 @app.command()
