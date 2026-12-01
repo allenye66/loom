@@ -1265,9 +1265,20 @@ def board_ls(as_json: bool = typer.Option(False, "--json")) -> None:
     _table(["category", "board", "chats", "posts", "unread", "last post"], rows) if rows else print("no categories yet")
 
 
+@board_app.command("disable")
+def board_disable(category: str = typer.Option(None, "--category", "-c", help="the category")) -> None:
+    """Turn a category's message board off (for you, in a plain shell; boards are on by default). Posts are kept."""
+    if _self_id():
+        _die("a chat can't turn a message board off — that's the user's call (the ▤ on the category in the dashboard, "
+             "or `loom board disable --category NAME` in their own shell)")
+    key, cname = _board_key(category)
+    _api("POST", f"/boards/{key}/disable")
+    print(f'turned off the message board for "{cname}" — its chats are told on their next message')
+
+
 @board_app.command("enable")
 def board_enable(category: str = typer.Option(None, "--category", "-c", help="the category")) -> None:
-    """Turn a category's message board on (for you, in a plain shell). Chats can't — it's the user's call."""
+    """Turn a category's message board back on (boards are on by default; for you, in a plain shell). Chats can't."""
     if _self_id():
         _die("a chat can't enable a message board — that's the user's call (the ▤ on the category in the dashboard, "
              "or `loom board enable --category NAME` in their own shell)")

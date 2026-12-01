@@ -15,6 +15,7 @@ import { useNote } from '../notes/notesStore';
 import { STATUS_TONE, StatusPanel } from '../status/StatusPanel';
 import { UsageChip } from '../usage/UsageChip';
 import { MentionPicker } from './MentionPicker';
+import { ReloadMenu, type ReloadAsk } from './ReloadMenu';
 import { BoardChip } from '../board/BoardButtons';
 import { MuteButton, useChatMuted } from '../notify/mute';
 import { usePrScout } from '../chat/usePrScout';
@@ -451,6 +452,10 @@ export function TerminalView({
   // Jump between the messages you sent (term/messageNav.ts). The effect owns the xterm instance,
   // so it publishes the jump function here for the header buttons.
   const jumpRef = useRef<((dir: -1 | 1) => void) | null>(null);
+  // ↻ menu (redraw / restart the agent): the actions live in the terminal effect (they need the socket and xterm).
+  const reloadRef = useRef<{ redraw: () => void; restart: (force: boolean) => void } | null>(null);
+  const [reloadOpen, setReloadOpen] = useState(false);
+  const [reloadAsk, setReloadAsk] = useState<ReloadAsk | null>(null); // the server refused a restart: what it would cost
   const [scrolledUp, setScrolledUp] = useState(false); // viewport above live output → ↓ is useful
   const [jumpNote, setJumpNote] = useState<{ text: string; id: number } | null>(null);
 
@@ -594,6 +599,24 @@ export function TerminalView({
       setScrolledUp(b.viewportY < b.baseY);
     });
 
+    // ↻ redraw: re-measure, force the pty's size back in sync with what xterm really is, and repaint (the resize schedules a
+    // settled snapshot). ↻ restart: ask the server to relaunch the agent at this size — it refuses (reload-blocked) if that
+    // would cut a turn or drop unsent text, and the menu then asks before sending force.
+    const redraw = () => {
+      try {
+        fit.fit();
+      } catch {
+        /* container not measured yet */
+      }
+      lastSentDims = '';
+      sendResize(term.cols, term.rows);
+      term.focus();
+    };
+    reloadRef.current = {
+      redraw,
+      restart: (force) => send({ type: 'reload', cols: term.cols, rows: term.rows, force }),
+    };
+
     let sawOutput = false;
     const connect = () => {
       const proto = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -621,9 +644,28 @@ export function TerminalView({
                 sessionAgent = m.agent;
                 setLiveAgent(m.agent);
               }
+            } else if (m.type === 'reloading') {
+              // The agent is being restarted (from this tab or another): drop the old screen — its text was wrapped at an old
+              // width — and wait for the new agent's output.
+              resetSnap();
+              dec.decode(new Uint8Array());
+              term.reset();
+              nav.reset();
+              sawOutput = false;
+              setBooting(true);
+              setReloadAsk(null);
+              setReloadOpen(false);
+              lastSentDims = `${term.cols}x${term.rows}`;
+            } else if (m.type === 'reload-blocked') {
+              if (m.unsupported) {
+                redraw(); // a legacy tmux session has nothing to restart — the best we can do is repaint
+                setReloadOpen(false);
+              } else {
+                setReloadAsk({ working: !!m.working, draft: !!m.draft });
+              }
             } else if (m.type === 'exit') {
               setBooting(false);
-              term.write(`\r\n\x1b[2m[${sessionAgent} exited — close and reopen to start a new session]\x1b[0m\r\n`);
+              term.write(`\r\n\x1b[2m[${sessionAgent} exited — ↻ in the header restarts it]\x1b[0m\r\n`);
             } else if (m.type === 'error') {
               setBooting(false);
               term.write(`\r\n\x1b[31m[loom] ${m.message}\x1b[0m\r\n`);
@@ -1023,6 +1065,15 @@ export function TerminalView({
             <OpenShellButton cwd={cwd} />
             <OpenInIde cwd={cwd} />
             {resume && <MuteButton id={resume} muted={chatMuted} />}
+            <ReloadMenu
+              agent={liveAgent ?? agent ?? 'claude'}
+              open={reloadOpen}
+              setOpen={setReloadOpen}
+              ask={reloadAsk}
+              clearAsk={() => setReloadAsk(null)}
+              onRedraw={() => reloadRef.current?.redraw()}
+              onRestart={(force) => reloadRef.current?.restart(force)}
+            />
             <button
               onClick={onClose}
               title="detach (the session keeps running)"

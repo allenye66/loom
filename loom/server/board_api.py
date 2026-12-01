@@ -55,7 +55,7 @@ def _require_enabled(key: str, cat: dict) -> None:
     if not board.is_enabled(key):
         raise HTTPException(
             409,
-            f'the message board for category "{cat["name"]}" isn\'t enabled — only the user can turn it on '
+            f'the message board for category "{cat["name"]}" has been turned off — only the user can turn it back on '
             "(dashboard → the ▤ on the category's header). Until then, message chats directly with `loom chats send`.",
         )
 
@@ -224,12 +224,25 @@ async def wait_for_posts(
 def enable_board(key: str, x_loom_chat: str | None = Header(None)) -> dict:
     """Turn a category's board on. Only the user does this (dashboard, or `loom board enable` in a
     plain shell): a request that carries an agent's `X-Loom-Chat` is refused — whether a group of
-    chats shares a channel is the user's call, not theirs. Idempotent; no off switch for now."""
+    chats shares a channel is the user's call, not theirs. Idempotent. (Boards are on by default — this is for turning
+    one back on after `disable`.)"""
     cat = _category(key)
     if x_loom_chat:
         raise HTTPException(403, "only the user can enable a message board (it's the ▤ on the category in the dashboard)")
     _require_live(cat)
     out = board.enable(key)
+    return {**out, "name": cat["name"]}
+
+
+@router.post("/boards/{key}/disable")
+def disable_board(key: str, x_loom_chat: str | None = Header(None)) -> dict:
+    """Turn a category's board off (posts are kept). User only, like enable — an agent can't switch off a channel
+    its siblings rely on."""
+    cat = _category(key)
+    if x_loom_chat:
+        raise HTTPException(403, "only the user can turn a message board off (it's the ▤ on the category in the dashboard)")
+    _require_live(cat)
+    out = board.disable(key)
     return {**out, "name": cat["name"]}
 
 

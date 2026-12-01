@@ -1489,6 +1489,21 @@ async def term_ws(websocket: WebSocket) -> None:
             elif t == "repaint":
                 perf.log(f"WS repaint {chat_id}")  # full redraw — a burst here == flicker on typing
                 await ts.repaint()  # tmux: refresh-client redraw; pty: settled snapshot bracket
+            elif t == "reload":
+                # Restart the agent in place at the browser's size (the "↻ restart" button) — see terminals.reload_terminal.
+                perf.log(f"WS reload {chat_id} force={bool(m.get('force'))}")
+                new_ts, blockers = await terminals.reload_terminal(
+                    chat_id, cwd, max(int(m.get("cols") or cols), 20), max(int(m.get("rows") or rows), 5), force=bool(m.get("force")))
+                if blockers:
+                    await websocket.send_json({"type": "reload-blocked", **blockers})
+                elif new_ts is not None and new_ts is not ts:
+                    # The agent had exited, so a fresh session object now hosts it: follow it.
+                    ts.unsubscribe(websocket)
+                    ts = new_ts
+                    with contextlib.suppress(Exception):
+                        await websocket.send_json({"type": "reloading"})
+                        await websocket.send_json({"type": "backend", "backend": ts.backend, "agent": agent})
+                    await ts.subscribe(websocket)
             elif t == "ping":
                 await websocket.send_json({"type": "pong"})
     except WebSocketDisconnect:

@@ -114,7 +114,7 @@ Full code map + data flow + the WS protocol: **`docs/ARCHITECTURE.md`**.
   (`loom board post|read|wait`, a dashboard modal with unread badges); each Claude message gets only
   the context that matters via a `UserPromptSubmit` hook (roster, unread posts, resolved `@chat`
   mentions — nothing when there's nothing new); `@@` in the terminal opens a chat picker. Boards are
-  **off until the user enables one per category** (the ▤ on the category header); chats are told.
+  **on by default** (D36; the user can turn one off per category from the ▤ on its header, or `loom board disable`); chats are told.
 - **Attention layer** (D24 → D28) — **agent-pushed** notifications: an agent that needs the user's decision runs
   `loom notify "<question>"` → desktop notification (opt-in, per-chat mute) + the bell's **notification panel**
   (reply inline or jump to the chat; the agent is told which question the reply answers) + `(N) loom` tab badge.
@@ -131,6 +131,8 @@ Full code map + data flow + the WS protocol: **`docs/ARCHITECTURE.md`**.
   without searching the conversation: agents run `loom artifact add <path|url> -t … -n …`, loom finds published Artifacts / report-like files in the transcript on its own,
   and the Haiku session summary (D33) adds verified claims. Files get a durable copy in `~/.loom/artifacts/` (served sandboxed, by id). The chat header's `▦ N` opens a
   per-chat drawer; the sidebar's "▦ artifacts" searches across all chats; Find a session matches on them too.
+- **`↻` redraw / restart** (D35) — the chat header's `↻` fixes a terminal that went wonky after a resize: *redraw* (instant, changes nothing) or *restart* the agent in place (same
+  conversation, relaunched at the current width — inline text is hard-wrapped at print time, so only a relaunch re-wraps it). It asks first if the agent is mid-turn or you have unsent text.
 - **PR scout** (D29) — while you're on a chat, a per-minute scan links PRs the transcript scraper missed (branch→PR
   via `gh`, plus a gated Haiku read of the conversation).
 - **PR → author agent** (D27) — `loom chats pr <url|#N>` finds the loom chat that wrote a PR (created / pinned /

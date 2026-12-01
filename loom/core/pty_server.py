@@ -808,10 +808,26 @@ def is_session_alive(socket_path: str | None) -> bool:
     return b"pty_server" in cmdline
 
 
+def _has_exited(pid: int) -> bool:
+    """True once the process no longer runs. A daemon THIS process spawned and that has exited stays a zombie until
+    reaped — `kill(pid, 0)` still succeeds on a zombie, so polling it alone waits out the whole timeout (every restart
+    cost 5 s) — hence waitpid first. For a daemon we didn't spawn (loom restarted since) waitpid raises, and
+    `kill(pid, 0)` is the check."""
+    try:
+        done, _ = os.waitpid(pid, os.WNOHANG)
+        return done == pid
+    except ChildProcessError:
+        pass  # not our child
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, OSError):
+        return True
+    return False
+
+
 def kill_session(socket_path: str | None):
     """Stop a pty_server by socket path (SIGTERM the pgroup, wait, SIGKILL,
-    unlink files). Works whether or not we're the spawning process (uses
-    os.kill(pid, 0) polling, not waitpid, since the daemon is start_new_session)."""
+    unlink files). Works whether or not we're the spawning process (see _has_exited)."""
     if not socket_path:
         return
     pid_file = socket_path + ".pid"
@@ -835,9 +851,7 @@ def kill_session(socket_path: str | None):
                     pass
             terminated = False
             for _ in range(50):     # 5 s
-                try:
-                    os.kill(pid, 0)
-                except (ProcessLookupError, OSError):
+                if _has_exited(pid):
                     terminated = True
                     break
                 time.sleep(0.1)

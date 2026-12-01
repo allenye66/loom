@@ -101,13 +101,13 @@ def _workspace_block(me_name: str, chat_id: str, cat: dict, sibs: list[dict], bo
     mentions = "The user may @mention chats in a message; resolved mentions are listed with it."
     if board_on:
         return head + (
-            ("The user just ENABLED this category's shared message board. " if newly else "This category has a shared message board. ")
+            ("This category's shared message board is now ON (it was off). " if newly else "This category has a shared message board. ")
             + "`loom board read|post|wait` — post findings, decisions and handoffs there; unread posts are attached to your next "
             "user message. Tag a chat with `@chat-name` in a post to notify it (its agent gets a nudge). Message one chat directly with "
             + '`loom chats send <id> "…"`. ' + mentions
         )
     return head + (
-        "This category has no message board — the user hasn't enabled one (they can, from the dashboard). To hand something to "
+        "This category's message board is turned off (only the user can turn it back on, from the dashboard). To hand something to "
         'another chat, use `loom chats send <id> "…"`. ' + mentions
     )
 

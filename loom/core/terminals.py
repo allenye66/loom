@@ -226,6 +226,14 @@ class _SessionBase:
         # opened session reads as active until it actually goes quiet.
         self.last_output = time.monotonic()
 
+    def _reset_input_state(self) -> None:
+        """Forget what we knew about the composer — a freshly (re)started agent has an empty input box."""
+        self._line_buf = bytearray()
+        self._paste_depth = 0
+        self._guard_carry = b""
+        self._typed = False
+        self.draft = DraftTracker()
+
     # --- transport hooks -------------------------------------------------------
     @property
     def attached(self) -> bool:
@@ -776,6 +784,7 @@ class PtyTerminalSession(_SessionBase):
         self.socket_path = _socket_path(chat_id)
         self.sock: socket.socket | None = None
         self._decoder = _SnapshotStreamDecoder()
+        self._reload_lock = asyncio.Lock()  # one restart at a time (a double-click must not kill the agent it just started)
 
     @property
     def attached(self) -> bool:
@@ -934,6 +943,32 @@ class PtyTerminalSession(_SessionBase):
         self.cols, self.rows = cols, rows
         if self.sock is not None:
             self._raw_send(encode_resize(rows, cols))
+
+    # --- reload: restart the agent in place ----------------------------------
+    async def reload(self, cols: int, rows: int) -> None:
+        """Restart the agent in this session — same conversation, THIS size — without dropping any subscriber.
+
+        Why: an inline renderer hard-wraps what it prints at the width it had at that moment (xterm can't reflow
+        that), so text printed while the pane was narrow stays narrow after it's widened, and a browser refresh just
+        replays the same bytes. A relaunch (`claude --resume`) reprints the whole conversation at the current width.
+        Subscribers get a `reloading` frame (the browser resets its screen), then the new agent's output."""
+        async with self._reload_lock:
+            await self._broadcast_json({"type": "reloading"})
+            loop = asyncio.get_running_loop()
+            self._detach_socket()  # before the kill: our reader must not mistake it for an exit (_on_eof)
+            await loop.run_in_executor(None, kill_session, self.socket_path)
+            with contextlib.suppress(Exception):
+                _marker_path(self.chat_id).unlink(missing_ok=True)  # no longer "waiting on you"
+            self.backlog.clear()
+            self.outq = asyncio.Queue()  # whatever the old pump still held belongs to the old screen
+            self._decoder = _SnapshotStreamDecoder()
+            self._reset_input_state()
+            if cols >= 20 and rows >= 5:  # same degenerate-size floor as resize()
+                self.cols, self.rows = cols, rows
+            self.last_output = time.monotonic()
+            if _agent_for(self.chat_id) == "claude":
+                await loop.run_in_executor(None, _prepare_claude_launch, self.chat_id, self.cwd)
+            await self.open()  # spawns the daemon at self.cols x self.rows (resumes the conversation) and requests a snapshot
 
     # --- repaint (replaces tmux refresh-client) ------------------------------
     async def repaint(self) -> None:
@@ -1128,6 +1163,41 @@ async def open_terminal(
         if live is None or live.done():
             _codex_watchers[chat_id] = asyncio.create_task(_codex_bind_watch(chat_id, cwd, time.time()))
     return ts
+
+
+def reload_blockers(chat_id: str) -> dict:
+    """What restarting this chat's agent would cost right now: {"working": mid-turn, "draft": unsent text in the input box}."""
+    ts = _registry.get(chat_id)
+    try:
+        turn = (events_mod.turn_states().get(chat_id) or {}).get("turn")
+    except Exception:  # noqa: BLE001 — a status hint must never block a restart
+        turn = None
+    # Claude reports its turns through hooks, so no event = not mid-turn. The other agents have none: their TUIs
+    # animate while working, so very recent output is the best signal there is.
+    recent = ts is not None and time.monotonic() - ts.last_output < 3.0
+    working = turn == "running" or (turn is None and _agent_for(chat_id) != "claude" and recent)
+    return {"working": bool(working and ts is not None and ts.attached), "draft": bool(ts is not None and ts.draft.active)}
+
+
+async def reload_terminal(
+    chat_id: str, cwd: str | None, cols: int, rows: int, *, force: bool = False,
+) -> tuple[_SessionBase | None, dict | None]:
+    """Restart a chat's agent in place at the browser's current size (see PtyTerminalSession.reload) → (session,
+    blockers). `blockers` is set (and nothing was touched) when the agent is mid-turn or the composer holds an unsent
+    draft and `force` wasn't given, or {"unsupported": True} for a legacy tmux host (nothing to restart there).
+    If the agent has already exited, starting it again IS the reload."""
+    loop = asyncio.get_running_loop()
+    ts = _registry.get(chat_id)
+    if ts is not None and not isinstance(ts, PtyTerminalSession):
+        return ts, {"unsupported": True}
+    if ts is None or not ts.attached:
+        return await open_terminal(chat_id, cwd, cols, rows), None
+    if not force:
+        blockers = await loop.run_in_executor(None, reload_blockers, chat_id)
+        if blockers["working"] or blockers["draft"]:
+            return ts, blockers
+    await ts.reload(cols, rows)
+    return ts, None
 
 
 # --- headless control (the agent-facing `loom chats` harness — docs/DECISIONS.md D20) --------

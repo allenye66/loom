@@ -3,7 +3,7 @@ import type { Chat } from '../api';
 import { openBoard, useBoards } from './boardApi';
 
 /** The sidebar category header's board button. Off (the default): a hover-only ▤ that opens the
- *  "enable" prompt. On: always visible, with an unread badge when there's something new. */
+ *  turn-back-on prompt. On (the default): always visible, with an unread badge when there's something new. */
 export function BoardButton({ catId, name }: { catId: string; name: string }) {
   const { data } = useBoards();
   const b = data?.find((x) => x.key === catId);
@@ -17,7 +17,7 @@ export function BoardButton({ catId, name }: { catId: string; name: string }) {
       title={
         b?.enabled
           ? `message board for "${name}" — ${b.count} post${b.count === 1 ? '' : 's'}${unread ? `, ${unread} unread` : ''}`
-          : `enable a message board for "${name}" (off)`
+          : `message board for "${name}" is turned off — click to turn it back on`
       }
       className={`text-[10px] leading-none shrink-0 inline-flex items-center gap-0.5 ${
         unread
@@ -46,7 +46,7 @@ export function BoardChip({ chatId }: { chatId?: string }) {
   const me = chats?.find((c) => c.id === chatId);
   if (!me?.category) return null;
   const b = boards?.find((x) => x.key === me.category);
-  if (!b?.enabled) return null; // boards are opt-in per category; the sidebar's ▤ is where you turn one on
+  if (!b?.enabled) return null; // turned off for this category; the sidebar's ▤ is where you turn it back on
   const unread = b?.unread ?? 0;
   return (
     <button

@@ -1,0 +1,105 @@
+import { useEffect, useRef } from 'react';
+
+export type ReloadAsk = { working: boolean; draft: boolean };
+
+/** The header's ↻: fix a garbled terminal without closing the chat. Two levels —
+ *  • redraw: re-measure the pane, re-sync the size with the agent's pty and repaint. Instant; touches nothing.
+ *  • restart: relaunch the agent (same conversation, `--resume`) at the CURRENT width. An inline renderer hard-wraps what it
+ *    prints at the width it had at that moment, so text printed while the pane was narrow stays narrow after widening, and a
+ *    browser refresh just replays it; a restart reprints the whole conversation. If the agent is mid-turn or you have unsent
+ *    text, the server refuses first and this asks (`ask`) before doing it anyway. */
+export function ReloadMenu({
+  agent,
+  open,
+  setOpen,
+  ask,
+  clearAsk,
+  onRedraw,
+  onRestart,
+}: {
+  agent: string;
+  open: boolean;
+  setOpen: (v: boolean) => void;
+  ask: ReloadAsk | null;
+  clearAsk: () => void;
+  onRedraw: () => void;
+  onRestart: (force: boolean) => void;
+}) {
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: MouseEvent) => {
+      if (box.current && !box.current.contains(e.target as Node)) {
+        setOpen(false);
+        clearAsk();
+      }
+    };
+    const esc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpen(false);
+        clearAsk();
+      }
+    };
+    document.addEventListener('mousedown', away);
+    window.addEventListener('keydown', esc);
+    return () => {
+      document.removeEventListener('mousedown', away);
+      window.removeEventListener('keydown', esc);
+    };
+  }, [open, setOpen, clearAsk]);
+
+  const item = 'w-full text-left rounded-md px-2.5 py-2 hover:bg-surface-2 flex flex-col gap-0.5';
+  return (
+    <div ref={box} className="relative shrink-0">
+      <button
+        onClick={() => {
+          clearAsk();
+          setOpen(!open);
+        }}
+        title="screen garbled after a resize? redraw it, or restart the agent (keeps the conversation)"
+        className={`text-[13px] leading-none mono border rounded px-1.5 py-0.5 ${
+          open ? 'border-accent-dim text-accent bg-accent/10' : 'border-edge text-muted hover:text-ink'
+        }`}
+      >
+        ↻
+      </button>
+      {open && (
+        <div className="absolute right-0 top-full mt-1.5 w-80 z-50 rounded-lg border border-edge bg-surface shadow-2xl p-1.5 flex flex-col gap-0.5">
+          <button
+            className={item}
+            onClick={() => {
+              onRedraw();
+              setOpen(false);
+            }}
+          >
+            <span className="text-[12px] text-ink">redraw screen</span>
+            <span className="text-[11px] text-muted leading-snug">Re-measures the pane and repaints. Instant, changes nothing — fixes most tearing.</span>
+          </button>
+          {!ask ? (
+            <button className={item} onClick={() => onRestart(false)}>
+              <span className="text-[12px] text-ink">restart {agent}</span>
+              <span className="text-[11px] text-muted leading-snug">
+                Relaunches it at the current width so the whole conversation is re-wrapped — fixes text stuck at an old width. The conversation is kept.
+              </span>
+            </button>
+          ) : (
+            <div className="rounded-md border border-warn/40 bg-warn/10 px-2.5 py-2 flex flex-col gap-1.5">
+              <div className="text-[11px] text-ink leading-snug">
+                {ask.working && <div>{agent} is mid-turn — restarting interrupts it (you’d need to ask it to continue).</div>}
+                {ask.draft && <div>You have unsent text in the input box — restarting drops it.</div>}
+              </div>
+              <div className="flex gap-1.5">
+                <button onClick={() => onRestart(true)} className="text-[11px] px-2 py-1 rounded bg-warn/20 text-warn border border-warn/40 hover:bg-warn/30">
+                  restart anyway
+                </button>
+                <button onClick={clearAsk} className="text-[11px] px-2 py-1 rounded border border-edge text-muted hover:text-ink">
+                  cancel
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

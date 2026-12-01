@@ -25,11 +25,12 @@ export function BoardModal() {
 
 function Board({ boardKey }: { boardKey: string }) {
   const { data } = useBoardPosts(boardKey);
-  const { post, markSeen, enable } = useBoardActions();
+  const { post, markSeen, enable, disable } = useBoardActions();
   const [text, setText] = useState('');
   const [nudge, setNudge] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
+  const [confirmOff, setConfirmOff] = useState(false); // two-step "turn off" (no blocking browser dialog)
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true); // keep the view pinned to the newest post unless the reader scrolled up
 
@@ -92,7 +93,7 @@ function Board({ boardKey }: { boardKey: string }) {
         >
           <div className="px-4 py-3 flex items-center gap-2.5 border-b border-edge">
             <span className="text-sm font-semibold">▤ {data.name}</span>
-            <span className="text-[11px] mono text-muted">message board · off</span>
+            <span className="text-[11px] mono text-muted">message board · turned off</span>
             <div className="flex-1" />
             <button onClick={closeBoard} className="text-muted hover:text-ink text-lg leading-none px-1" aria-label="close">
               ✕
@@ -105,9 +106,9 @@ function Board({ boardKey }: { boardKey: string }) {
               orchestrator collecting its workers’ reports. You can read and post here too.
             </p>
             <p className="text-muted">
-              Once it’s on, every chat in the category is told on its next message (and can check with{' '}
-              <span className="mono">loom whoami</span>); chats can post, read and wait on it. Only you can turn it on, and for now it
-              can’t be turned off again.
+              Boards are on by default; you turned this one off. Turn it back on and every chat in the category is told on its next
+              message (and can check with <span className="mono">loom whoami</span>); chats can post, read and wait on it. Only you can
+              switch it on or off. Its earlier posts were kept.
             </p>
             {note && <p className="mono text-[11px] text-bad">{note}</p>}
           </div>
@@ -156,6 +157,36 @@ function Board({ boardKey }: { boardKey: string }) {
             {posts.length} post{posts.length === 1 ? '' : 's'} · {members.length} chat{members.length === 1 ? '' : 's'}
           </span>
           <div className="flex-1" />
+          {confirmOff ? (
+            <span className="flex items-center gap-1.5 text-[11px] mono">
+              <span className="text-warn">chats can’t post or read until it’s back on (posts are kept)</span>
+              <button
+                onClick={async () => {
+                  try {
+                    await disable(boardKey);
+                    setConfirmOff(false);
+                  } catch (e: any) {
+                    setConfirmOff(false);
+                    setNote(`couldn’t turn it off — ${e?.message ?? e}`);
+                  }
+                }}
+                className="px-1.5 py-0.5 rounded border border-warn/40 text-warn hover:bg-warn/10"
+              >
+                turn off
+              </button>
+              <button onClick={() => setConfirmOff(false)} className="px-1.5 py-0.5 rounded border border-edge text-muted hover:text-ink">
+                cancel
+              </button>
+            </span>
+          ) : (
+            <button
+              onClick={() => setConfirmOff(true)}
+              title="boards are on by default — turn this category's off (posts are kept; chats can't post or read until it's back on)"
+              className="text-[11px] mono text-muted/70 hover:text-ink px-1.5"
+            >
+              turn off…
+            </button>
+          )}
           <button onClick={closeBoard} className="text-muted hover:text-ink text-lg leading-none px-1" aria-label="close">
             ✕
           </button>

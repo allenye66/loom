@@ -15,7 +15,7 @@ export type BoardPost = {
 export type BoardSummary = {
   key: string;
   name: string;
-  enabled: boolean; // boards are off until the user turns one on, per category
+  enabled: boolean; // on by default; the user can turn one off, per category
   repo?: string | null;
   members: number;
   count: number;
@@ -71,9 +71,15 @@ export function useBoardActions() {
       refresh();
       return (await r.json()) as { post: BoardPost; nudged: Record<string, string> };
     },
-    /** Turn a category's board on (there's no off switch for now). */
+    /** Turn a category's board on (boards are on by default — this is for turning one back on). */
     enable: async (key: string) => {
       const r = await fetch(`/api/boards/${key}/enable`, { method: 'POST' });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({})))?.detail ?? `${r.status}`);
+      refresh();
+    },
+    /** Turn a category's board off (its posts are kept). */
+    disable: async (key: string) => {
+      const r = await fetch(`/api/boards/${key}/disable`, { method: 'POST' });
       if (!r.ok) throw new Error((await r.json().catch(() => ({})))?.detail ?? `${r.status}`);
       refresh();
     },

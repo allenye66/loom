@@ -650,6 +650,44 @@ artifacts are now logged against the chat that made them (`core/artifacts.py`; `
   URL, merged with the scanner's rows, invented nothing), the real `loom artifact add` CLI against an isolated server, and a real-browser run (finder, search, kind filter,
   per-chat panel, add / error toast / remove, sandboxed HTML, and Find a session with "produced" chips).
 
+## D35 — "↻": redraw the screen, or restart the agent in place, when the terminal goes wonky after a resize (2026-11-30)
+Symptom: after resizing, part of the scrollback is wrapped at ~40 columns while the live area is full width, with overlapping lines; the manual fix was Ctrl-C (kill claude) + a browser
+refresh. **Why it happens, and why it can't be prevented outright:** claude's inline renderer hard-wraps what it prints at the width the pane had at that moment (explicit newlines), and
+the daemon's replay ring is those raw bytes — so xterm can't reflow them, and a browser refresh (or the settled-snapshot repaint loom already does after every resize) replays the same
+wrapped text. Killing claude works because loom relaunches `claude --resume`, which reprints the whole conversation at the *current* width. (Checked: opening a chat with the drawers open
+launches claude at the right width — 82 cols for a 642 px pane — so the narrow text came from the pane really being narrow at some point, e.g. a window snap or a drawer, not a first-fit bug.)
+- **`↻` in the chat header** opens a small menu: **redraw screen** (refit, force the pty's size back in sync with what xterm really is — a resize is re-sent even if "unchanged" — and repaint;
+  instant, touches nothing) and **restart claude** (relaunch in place, same conversation, at the browser's size). A browser refresh isn't needed; the screen resets by itself.
+- **Restart in place** (`PtyTerminalSession.reload`, WS `{type:"reload"}`): detach, kill the daemon, clear the ring/queue/composer state, relaunch (`_prepare_claude_launch` + `open()`),
+  all under a lock so a double-click or two tabs can't leave two agents. Every subscriber gets `{type:"reloading"}` first (the browser `reset()`s xterm and shows the booting spinner), then the
+  new agent's output. It also revives an *exited* agent (the exit line now says "↻ in the header restarts it") — no close-and-reopen.
+- **It asks before costing something:** the server refuses (`{type:"reload-blocked", working, draft}`, nothing touched) if the agent is **mid-turn** (claude's hook turn state; for agents with no
+  hooks, output in the last 3 s) or the input box holds **unsent text** (DraftTracker); the menu shows what a restart would drop and offers "restart anyway" (`force`). A fresh session's
+  composer is empty, so a second restart doesn't ask. Legacy tmux sessions have nothing to restart — they just repaint.
+- **A real bug found on the way:** `kill_session` polled `os.kill(pid, 0)` for the old daemon to die, but a daemon loom itself spawned stays a *zombie* until reaped and `kill(pid, 0)` succeeds
+  on zombies — so every stop (archive, close, restart) waited out its full 5 s timeout. It now reaps with `waitpid(WNOHANG)` first (still `kill(pid, 0)` for daemons from before a loom restart);
+  a restart takes about a second with a trivial agent. **With real claude it's ~5 s** (measured with `sample` on the daemon: it blocks in `waitpid` on claude's own shutdown — ~2 s of graceful exit,
+  then ~3 s for the kernel to reclaim a big Node process after SIGKILL). Deliberately not overlapped: starting the new `claude --resume` while the old one is still dying risks two processes on one session.
+- Not done on purpose: auto-restarting after a resize. An idle-looking agent can still own background shells, subagents or a queued message that a restart would kill.
+- Verified: an end-to-end test against a real server and real pty daemons with a fake agent that prints its pid and launch size (new process at the new size, old one dead, second tab reset,
+  draft / mid-turn refusals and `force`, draft forgotten after a restart, a double restart leaves one agent, an exited agent comes back, connection stays live), and a real-browser run of the menu,
+  restart at a narrowed pane (launched at 82 cols to match), the unsent-text confirmation (cancel / restart anyway), redraw, and the exited-agent flow.
+
+## D36 — Message boards are on by default (2026-11-30)
+D22's boards were opt-in (off until the user enabled one per category). They're now **on for every category unless the user turns one off**: no `board_settings` row = on
+(`board.is_enabled`/`summary`), and a row is written only by an explicit choice. Categories that were enabled before keep their row and stay on; a category whose board is purged (category
+deleted) forgets its choice and returns to the default.
+- Opting out stays possible (it used to be "never enable it"): `POST /api/boards/{key}/disable` (user only, like enable — an agent's `X-Loom-Chat` gets 403, so a chat can't switch off a channel its
+  siblings rely on), `loom board disable --category X`, and a "turn off…" (two-step, no blocking dialog) in the board modal. Posts are kept while it's off; agents can't post or read, and are told
+  "turned off — only the user can turn it back on". Turning it back on is `enable` / the modal's button.
+- Agent-facing wording fixed to match: a board that is merely on by default no longer says "the user just ENABLED…" (it says it's now on, only after having been off), and the off message says
+  the board was turned off rather than never enabled.
+- Cost to know about: every chat in a category now gets the roster + board note on its first message of a session and any unread posts attached to later messages (still nothing when there's nothing new,
+  and chats outside a category are unaffected).
+- Verified: in-process suite (default on, post/read with no enable, whoami data, agent context text, off by the user / refused for an agent, 409 wording, off board reads empty, back on with posts kept,
+  legacy row, purge resets, per-category independence, archived category read-only, unknown → 404) and a real-browser run (▤ always visible and opens the board directly; turn off with confirm / cancel; the "turned off"
+  view; back on).
+
 ## Non-goals
 Rebuilding the agent/session-orchestration commodity layer; running a target repo's
 DB migrations (human-only); remote/multi-machine (local-only); per-worktree dev DBs (D2).

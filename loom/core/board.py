@@ -7,8 +7,8 @@ into each other's input box". A post looks like:
     {"seq": 7, "ts": 1794…, "from": "<chat id>" | "user", "from_name": "…",
      "to": ["<chat id>", …], "text": "…", "reply_to": 3 | null}
 
-A board is **off by default** and the user turns it on, per category (`enable`; there is no way
-back for now). Until then agents can't post or read it and are told so.
+A board is **on by default** for every category (D36); the user can turn one off, per category
+(`disable`), and back on (`enable`). While it's off agents can't post or read it and are told so.
 
 `seq` counts up from 1 per board (a board is a category id). Reading is cursor-based per reader
 (a chat id, or "user" for the dashboard): `unread` = posts after the reader's cursor that they
@@ -54,15 +54,17 @@ def _key(key: str) -> str:
     return key
 
 
-# --- opt-in: a board exists for a category only once the user has enabled it ----------------
+# --- on by default; the user can switch a category's board off (and on again) ----------------
+# A category with no `board_settings` row is ON. A row only exists once the user has chosen (enable/disable),
+# so categories that were enabled before the default flipped keep their row and stay on.
 def is_enabled(key: str) -> bool:
     with db.connect() as con:
         r = con.execute("SELECT enabled FROM board_settings WHERE board = ?", (_key(key),)).fetchone()
-        return bool(r and r["enabled"])
+        return True if r is None else bool(r["enabled"])
 
 
 def enable(key: str) -> dict:
-    """Turn a category's board on (idempotent). Deliberately one-way for now."""
+    """Turn a category's board on (idempotent) — an explicit choice, so it survives a future change of default."""
     with db.connect() as con:
         con.execute(
             "INSERT INTO board_settings (board, enabled, enabled_at) VALUES (?, 1, ?) "
@@ -72,9 +74,14 @@ def enable(key: str) -> dict:
     return {"key": key, "enabled": True}
 
 
-def enabled_keys() -> set[str]:
+def disable(key: str) -> dict:
+    """Turn a category's board off (idempotent). Its posts are kept; agents can't read or post until it's back on."""
     with db.connect() as con:
-        return {r["board"] for r in con.execute("SELECT board FROM board_settings WHERE enabled = 1")}
+        con.execute(
+            "INSERT INTO board_settings (board, enabled, enabled_at) VALUES (?, 0, NULL) ON CONFLICT(board) DO UPDATE SET enabled = 0",
+            (_key(key),),
+        )
+    return {"key": key, "enabled": False}
 
 
 def last_seq(key: str) -> int:
@@ -157,7 +164,7 @@ def summary(key: str, reader: str | None = None) -> dict:
     with db.connect() as con:
         r = con.execute("SELECT COUNT(*) AS n, COALESCE(MAX(seq),0) AS s, MAX(ts) AS t FROM board_posts WHERE board = ?", (_key(key),)).fetchone()
         on = con.execute("SELECT enabled FROM board_settings WHERE board = ?", (key,)).fetchone()
-        out = {"key": key, "enabled": bool(on and on["enabled"]), "count": int(r["n"]), "last_seq": int(r["s"]), "last_ts": r["t"]}
+        out = {"key": key, "enabled": True if on is None else bool(on["enabled"]), "count": int(r["n"]), "last_seq": int(r["s"]), "last_ts": r["t"]}
         if reader:
             c = con.execute("SELECT seq FROM board_cursors WHERE reader = ? AND board = ?", (reader, key)).fetchone()
             cur = int(c["seq"]) if c else 0
