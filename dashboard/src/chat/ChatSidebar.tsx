@@ -105,38 +105,6 @@ const saveProject = (name: string) => {
 // Live branch-name sanitizer: keep only chars git allows in a ref (spaces/anything else → '-').
 const sanitizeBranch = (s: string) => s.replace(/[^A-Za-z0-9._/-]+/g, '-');
 
-/** Open this worktree in Cursor so an admin can hand-edit the code (the chat keeps
- *  running — no handoff). */
-export function OpenInIde({ cwd }: { cwd?: string }) {
-  const [state, setState] = useState<'idle' | 'opening' | 'error'>('idle');
-  if (!cwd) return null;
-  const go = async () => {
-    setState('opening');
-    try {
-      const r = await fetch('/api/ide', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ cwd }),
-      });
-      if (!r.ok) throw new Error(String(r.status));
-      setState('idle');
-    } catch {
-      setState('error');
-      setTimeout(() => setState('idle'), 2500);
-    }
-  };
-  return (
-    <button
-      title={`Open this worktree in your editor (set 'editor:' in .loom.yaml or $LOOM_EDITOR):\n${cwd}`}
-      onClick={go}
-      disabled={state === 'opening'}
-      className="text-[11px] mono text-muted hover:text-ink border border-edge rounded px-2 py-0.5 shrink-0 disabled:opacity-50"
-    >
-      {state === 'opening' ? 'opening…' : state === 'error' ? 'failed' : '✎ edit'}
-    </button>
-  );
-}
-
 /** Poll a URL from the browser every `ms` to see if it's actually serving. Uses `no-cors`:
  *  the response is opaque (we can't read it), but the fetch RESOLVES when the server answered
  *  and REJECTS on connection-refused — enough to know the port is live, regardless of whether

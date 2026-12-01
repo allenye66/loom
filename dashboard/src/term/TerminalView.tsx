@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
-import { DevStackBar, OpenInIde } from '../chat/ChatSidebar';
+import { DevStackBar } from '../chat/ChatSidebar';
 import { InlineRename, useRenameChat } from '../chat/InlineRename';
 import { PrBadges } from '../components/PrBadges';
 import { Spinner } from '../components/Spinner';
@@ -1063,7 +1063,6 @@ export function TerminalView({
               copy text
             </button>
             <OpenShellButton cwd={cwd} />
-            <OpenInIde cwd={cwd} />
             {resume && <MuteButton id={resume} muted={chatMuted} />}
             <ReloadMenu
               agent={liveAgent ?? agent ?? 'claude'}
