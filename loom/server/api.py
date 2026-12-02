@@ -39,6 +39,7 @@ from loom.core import (
     monitor,
     perf,
     artifacts,
+    prbranches,
     prlink,
     prscout,
     sessindex,
@@ -1371,6 +1372,33 @@ def open_shell(body: ShellIn) -> dict:
         raise HTTPException(400, f"no such directory: {body.cwd}")
     opened = claude_session._launch(f"cd {shlex.quote(str(p))}", label=p.name, prefer="terminal")
     return {"opened": opened}
+
+
+@router.get("/pr-branches")
+async def pr_branches(cwd: str, scope: str = "mine") -> dict:
+    """The repo's open PRs (yours, or `scope=all`), each with the local worktree already on its branch — the `⧉ terminal` picker (D37)."""
+    try:
+        return await run_in_threadpool(prbranches.list_open, cwd, scope != "all")
+    except prbranches.PrBranchError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+class PrOpenIn(BaseModel):
+    cwd: str  # a directory of the repo (the chat's worktree)
+    number: int
+    branch: str
+    cross_repo: bool = False
+
+
+@router.post("/pr-branches/open")
+async def open_pr_branch(body: PrOpenIn) -> dict:
+    """Open a native shell on an open PR's branch: in the worktree that already has it, else in a new worktree (D37)."""
+    try:
+        res = await run_in_threadpool(prbranches.open_branch, body.cwd, body.number, body.branch, body.cross_repo)
+    except prbranches.PrBranchError as e:
+        raise HTTPException(400, str(e)) from e
+    opened = claude_session._launch(f"cd {shlex.quote(res['path'])}", label=Path(res["path"]).name, prefer="terminal")
+    return {**res, "opened": opened}
 
 
 @router.get("/terminals")

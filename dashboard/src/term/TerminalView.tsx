@@ -16,6 +16,7 @@ import { STATUS_TONE, StatusPanel } from '../status/StatusPanel';
 import { UsageChip } from '../usage/UsageChip';
 import { MentionPicker } from './MentionPicker';
 import { ReloadMenu, type ReloadAsk } from './ReloadMenu';
+import { ShellMenu } from './ShellMenu';
 import { BoardChip } from '../board/BoardButtons';
 import { MuteButton, useChatMuted } from '../notify/mute';
 import { usePrScout } from '../chat/usePrScout';
@@ -144,41 +145,6 @@ function jumpNoteText(r: JumpResult): string | null {
     case 'live':
       return r.moved ? 'back to live output' : null;
   }
-}
-
-/** Opens a plain native shell (Terminal.app) in this worktree — no agent. */
-function OpenShellButton({ cwd }: { cwd?: string }) {
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState(false);
-  if (!cwd) return null;
-
-  const run = async () => {
-    setBusy(true);
-    setErr(false);
-    try {
-      const r = await fetch('/api/shell', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ cwd }),
-      });
-      setErr(!r.ok);
-    } catch {
-      setErr(true);
-    }
-    setBusy(false);
-    setTimeout(() => setErr(false), 2500);
-  };
-
-  return (
-    <button
-      onClick={run}
-      disabled={busy}
-      title="open a plain shell in this worktree (native Terminal)"
-      className="text-[11px] mono text-muted hover:text-ink border border-edge rounded px-2 py-0.5 shrink-0 disabled:opacity-50"
-    >
-      {busy ? 'opening…' : err ? 'failed' : '⧉ terminal'}
-    </button>
-  );
 }
 
 function toolLine(t: any): string {
@@ -456,6 +422,7 @@ export function TerminalView({
   const reloadRef = useRef<{ redraw: () => void; restart: (force: boolean) => void } | null>(null);
   const [reloadOpen, setReloadOpen] = useState(false);
   const [reloadAsk, setReloadAsk] = useState<ReloadAsk | null>(null); // the server refused a restart: what it would cost
+  const [dupHint, setDupHint] = useState(false); // a width change since the agent started: claude re-printed its last answer, leaving a duplicate
   const [scrolledUp, setScrolledUp] = useState(false); // viewport above live output → ↓ is useful
   const [jumpNote, setJumpNote] = useState<{ text: string; id: number } | null>(null);
 
@@ -491,6 +458,7 @@ export function TerminalView({
     let pingTimer: number | undefined;
     let retry = 0;
     let connectedOnce = false; // a later attach is a RECONNECT (see the server's archived-chat rule)
+    let lastCols = 0; // the width the agent was last told (a change is what makes claude re-print)
     let lastSentDims = ''; // last "COLSxROWS" sent — dedup redundant resizes (each is a SIGWINCH → full re-render)
     // Which host backs this session — the server says in its `backend` control frame.
     // Branches the wheel path: tmux owns the screen (forward SGR wheel events), pty gives
@@ -522,6 +490,10 @@ export function TerminalView({
       // Not attached yet (first fit, or mid-reconnect): the attach frame carries the size, and the
       // server repaints a newcomer itself — a resize+repaint here would just double that snapshot.
       if (k === lastSentDims || ws?.readyState !== WebSocket.OPEN) return;
+      // claude answers a width change by re-printing its last answer and leaving the old copy above it (verified with real claude, +40–80 lines per
+      // resize; a redraw can't remove it, only a restart can) — so flag ↻ once the width has changed on a session that has something on screen.
+      if (cols !== lastCols && liveBackend === 'pty' && sessionAgent === 'claude' && term.buffer.active.length > term.rows) setDupHint(true);
+      lastCols = cols;
       lastSentDims = k;
       send({ type: 'resize', cols, rows });
       scheduleRepaint();
@@ -631,6 +603,7 @@ export function TerminalView({
         send({ chat_id: resume, cwd, cols: term.cols, rows: term.rows, agent, reconnect: connectedOnce });
         connectedOnce = true;
         lastSentDims = `${term.cols}x${term.rows}`; // session is (re)attached at this size — seed the dedup
+        lastCols = term.cols;
         pingTimer = window.setInterval(() => send({ type: 'ping' }), 25000);
       };
       ws.onmessage = (ev) => {
@@ -655,7 +628,9 @@ export function TerminalView({
               setBooting(true);
               setReloadAsk(null);
               setReloadOpen(false);
+              setDupHint(false); // a fresh agent has printed everything at this width
               lastSentDims = `${term.cols}x${term.rows}`;
+              lastCols = term.cols;
             } else if (m.type === 'reload-blocked') {
               if (m.unsupported) {
                 redraw(); // a legacy tmux session has nothing to restart — the best we can do is repaint
@@ -1062,13 +1037,14 @@ export function TerminalView({
             >
               copy text
             </button>
-            <OpenShellButton cwd={cwd} />
+            <ShellMenu cwd={cwd} />
             {resume && <MuteButton id={resume} muted={chatMuted} />}
             <ReloadMenu
               agent={liveAgent ?? agent ?? 'claude'}
               open={reloadOpen}
               setOpen={setReloadOpen}
               ask={reloadAsk}
+              hint={dupHint}
               clearAsk={() => setReloadAsk(null)}
               onRedraw={() => reloadRef.current?.redraw()}
               onRestart={(force) => reloadRef.current?.restart(force)}

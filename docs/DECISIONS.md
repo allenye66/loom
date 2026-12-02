@@ -668,6 +668,15 @@ launches claude at the right width — 82 cols for a 642 px pane — so the narr
   on zombies — so every stop (archive, close, restart) waited out its full 5 s timeout. It now reaps with `waitpid(WNOHANG)` first (still `kill(pid, 0)` for daemons from before a loom restart);
   a restart takes about a second with a trivial agent. **With real claude it's ~5 s** (measured with `sample` on the daemon: it blocks in `waitpid` on claude's own shutdown — ~2 s of graceful exit,
   then ~3 s for the kernel to reclaim a big Node process after SIGKILL). Deliberately not overlapped: starting the new `claude --resume` while the old one is still dying risks two processes on one session.
+- **Follow-up (12-02): why `redraw` could not fix the real-world case, reproduced with real claude.** On an isolated server (real `claude`, haiku/low), a long answer followed by one idle window resize
+  (1300 → 900 → 1300 px) left a duplicated copy of the last answer in scrollback: **+41 lines and 14 duplicated tags** (+81 lines on a second cycle; a resize *during* streaming did the same to the previous answer).
+  Mechanism (from the bytes claude emits on SIGWINCH): it moves the cursor up ~5 rows, erases, then **re-prints the whole last turn** — taller than the viewport — and never removes the old copy above it. That is claude's
+  behaviour in any terminal, not something xterm's reflow causes. A redraw replays the daemon's byte ring, which already contains the duplicate (228 lines before, 228 after); Ctrl+L is a no-op (228 → 228);
+  only a restart cleans it (**133 → 97 lines, every tag exactly once, history re-printed at the current width, ~4 s**, verified twice incl. at a narrower window). So: the menu now says plainly what redraw can't do, and the `↻`
+  shows an accent dot once the width has changed on a session with something on screen ("resizing made claude print its last answer again — restart to clean it"), cleared by a restart.
+  **Tried and reverted:** blanking xterm's viewport (`ESC[H ESC[2J`, then refit in the write callback) before a size-changing fit, plus dropping the post-resize snapshot for claude — it did not reduce the ghost
+  (+81 lines again), because the reprint is the whole last turn, not just a viewport repaint. Also observed (not fixed): a resize that lands while claude is still *starting* (or at its trust dialog) can leave it
+  blank until a keypress — claude clears the screen and never repaints.
 - Not done on purpose: auto-restarting after a resize. An idle-looking agent can still own background shells, subagents or a queued message that a restart would kill.
 - Verified: an end-to-end test against a real server and real pty daemons with a fake agent that prints its pid and launch size (new process at the new size, old one dead, second tab reset,
   draft / mid-turn refusals and `force`, draft forgotten after a restart, a double restart leaves one agent, an exited agent comes back, connection stays live), and a real-browser run of the menu,
@@ -687,6 +696,25 @@ deleted) forgets its choice and returns to the default.
 - Verified: in-process suite (default on, post/read with no enable, whoami data, agent context text, off by the user / refused for an agent, 409 wording, off board reads empty, back on with posts kept,
   legacy row, purge resets, per-category independence, archived category read-only, unknown → 404) and a real-browser run (▤ always visible and opens the board directly; turn off with confirm / cancel; the "turned off"
   view; back on).
+
+## D37 — `⧉ terminal` can open a shell on any open PR's branch (2026-12-01)
+With many PRs in flight you often want a terminal *on that branch* (run it, poke at it, rebase it) without disturbing the worktree a chat is using. The chat header's `⧉ terminal` used to open a
+native shell on the chat's own worktree; it's now a picker (`term/ShellMenu.tsx`): **this worktree** first (the old one-click behaviour, one click further), then the repo's **open PRs** — yours by
+default, "everyone" to include the rest — each marked **● here** (this chat's worktree), **● worktree** (a local worktree already has the branch) or **+ new worktree**; a filter box matches title / branch / # / author.
+- **`core/prbranches.py`.** `list_open` asks GitHub via `gh pr list --repo <slug> --state open --json …` (≤100, `--author @me` unless "everyone"; the PR list is cached ~45 s, the worktree mapping is
+  recomputed from `git worktree list --porcelain` on every call — the picker refetches each time it opens, so a worktree you just created shows up straight away). `open_branch` returns the existing
+  worktree for the branch, else: `git fetch origin +refs/heads/<b>:refs/remotes/origin/<b>`, then `git worktree add -b <b> <worktree_base>/<slug> origin/<b>` (upstream set, so `git pull`/`push` just work) — or, if a
+  local branch of that name exists and isn't checked out anywhere, it's used **as it is** (and the UI says how many commits behind origin it is; it is never fast-forwarded behind your back). `<worktree_base>` is
+  the repo's `.loom.yaml` `worktree_base`, else `~/.loom/worktrees/<repo>` — next to loom's own, so nothing new to discover. If a non-worktree folder is already at that path it falls back to `<slug>-pr<N>` and never touches it.
+- **Fork PRs** (`isCrossRepository`): their branch name is theirs and could clash with ours (a fork's `main`), so they're fetched from `refs/pull/<N>/head` into a local `pr-<N>` branch.
+- **A plain `git worktree`, not a loom task:** no chat, ports or setup — nothing for loom to track or reap (verified: no code scans the worktree dirs). No existing worktree is checked out into, fetched into or modified; the
+  repo's own main checkout is untouched. Everything goes to git as argv (no shell); the branch name is validated with `git check-ref-format`, the directory first.
+- Terminal.app is launched exactly as `/api/shell` does (`claude_session._launch`, with the skip-autoclaude marker). Errors are readable toasts ("couldn't fetch feat-x from origin: couldn't find remote ref") and the picker stays open.
+- Bugs found while testing: a nonexistent directory crashed with a 500 (the branch was validated before the directory); and the picker kept showing "+ new worktree" for a worktree it had just created (a 20 s client cache over server data that's computed fresh).
+- Not done: listing branches without a PR, deleting the worktrees it creates, or a loom chat on them (use `+ new` for an agent worktree).
+- Verified: an end-to-end suite with real git (bare origin + worktrees) and a fake `gh` — list (mine/everyone, ordering, worktree mapping, current), reuse, create (location, commit, upstream, launcher), reopen, slash branches, path collision,
+  fork PR, stale local branch, deleted remote branch (no half-made worktree), bad inputs, no-`gh` fallback — and a real-browser run against a scratch repo with the Terminal launcher stubbed (list, filter, everyone,
+  create, reuse, this worktree, error toast, the refresh fix).
 
 ## Non-goals
 Rebuilding the agent/session-orchestration commodity layer; running a target repo's

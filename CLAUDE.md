@@ -143,7 +143,7 @@ Full code map + data flow + the WS protocol: **`docs/ARCHITECTURE.md`**.
   working on a handoff prompt).
 - **In-chat tools** — dev-stack start/stop + FE/BE/test logs, transcript search,
   copy-text panel, ⌘↑/⌘↓ message jumps, image drop, PR badges, Claude usage chip,
-  `⧉ terminal` (plain shell in the worktree). (The empty-state screen still has "open branch in editor"; the chat header's `✎ edit` was removed.)
+  `⧉ terminal` (a native shell on this worktree, or on the branch of any open PR — D37: it opens the worktree that already has the branch, else creates one). (The empty-state screen still has "open branch in editor"; the chat header's `✎ edit` was removed.)
 
 **Open cleanup:** delete the legacy tmux host once no classic sessions remain, and the
 unmounted `TasksView` / `TaskCard` / `ChatsView` components. See
