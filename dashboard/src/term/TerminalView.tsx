@@ -447,6 +447,22 @@ export function TerminalView({
       scrollback: 50000,
       theme: THEME,
       allowProposedApi: true, // registerDecoration — highlights the message a jump lands on
+      // Clickable links (OSC 8 hyperlinks — the PR / artifact URLs claude prints). xterm's default asks a blocking
+      // confirm("Do you want to navigate to …? WARNING: This link could potentially be dangerous") on EVERY click, because a link's visible text
+      // can differ from its target. Open http(s) links straight away in a new tab with no opener (the tab shows the real URL), and put the real target in
+      // the pane's tooltip while hovering so you can see where a click goes first. Anything that isn't http(s) is ignored.
+      linkHandler: {
+        allowNonHttpProtocols: false,
+        activate: (_e, uri) => {
+          if (/^https?:\/\//i.test(uri)) window.open(uri, '_blank', 'noopener,noreferrer');
+        },
+        hover: (_e, uri) => {
+          if (holderRef.current) holderRef.current.title = uri;
+        },
+        leave: () => {
+          if (holderRef.current) holderRef.current.title = '';
+        },
+      },
     });
     const fit = new FitAddon();
     term.loadAddon(fit);

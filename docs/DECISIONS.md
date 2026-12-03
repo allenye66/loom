@@ -716,6 +716,17 @@ default, "everyone" to include the rest — each marked **● here** (this chat'
   fork PR, stale local branch, deleted remote branch (no half-made worktree), bad inputs, no-`gh` fallback — and a real-browser run against a scratch repo with the Terminal launcher stubbed (list, filter, everyone,
   create, reuse, this worktree, error toast, the refresh fix).
 
+## D38 — Clicking a link in the terminal opens it; no "WARNING: This link could potentially be dangerous" popup (2026-12-02)
+The PR / artifact URLs claude prints are OSC 8 hyperlinks. xterm.js handles clicks on them itself and, by default, calls a blocking `confirm("Do you want to navigate to <url>? WARNING: This link could potentially
+be dangerous")` every time — its guard against a link whose visible text differs from its target. loom now sets xterm's `linkHandler` (term/TerminalView.tsx): **http(s) links open straight away** in a new tab with
+`noopener,noreferrer` (the tab can't reach loom), **non-http(s) links (e.g. `javascript:`) are ignored** (`allowNonHttpProtocols: false`), and while the pointer is over a link its **real target is shown as the pane's tooltip**
+(cleared on leave) — the thing the dialog was protecting: you can see where a click goes before you click it.
+- Trade-off: a deceptive link (text says `github.com/acme/real`, target is `example.com/evil`) now opens without a prompt; the tooltip and the new tab's address bar show the real URL. Agent output is untrusted, so if you'd rather keep a prompt
+  for hosts other than your own, the allowlist goes in `activate`.
+- Verified in a real browser against a fake agent printing three OSC 8 links with `confirm` / `window.open` recorded: the PR link opened with `("https://github.com/…/pull/2353", "_blank", "noopener,noreferrer")` and no dialog;
+  the deceptive link's hover tooltip showed `https://example.com/evil`; the `javascript:` link had no pointer cursor, no tooltip and opened nothing. (The test browser had stopped delivering animation frames — occluded window — so the page
+  needed `requestAnimationFrame` polyfilled with a timer to attach; unrelated to the change.)
+
 ## Non-goals
 Rebuilding the agent/session-orchestration commodity layer; running a target repo's
 DB migrations (human-only); remote/multi-machine (local-only); per-worktree dev DBs (D2).
