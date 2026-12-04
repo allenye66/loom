@@ -13,7 +13,7 @@ import { setActiveProjectName } from './activeProject';
 import {
   addCategory,
   archiveCategory,
-  assignChat,
+  assignChats,
   claimUnscopedCategories,
   refreshCategories,
   removeCategory,
@@ -451,7 +451,17 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
     setQState(v);
   };
   const [order, setOrder] = useState<string[]>(loadChatOrder);
-  const dragId = useRef<string | null>(null);
+  const dragIds = useRef<string[]>([]); // the chat(s) being dragged — the shift-click selection, or just the grabbed row
+  // Chats picked with shift-click: dragging any one of them moves them all together.
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const clearSelected = () => setSelected((s) => (s.size ? new Set() : s));
+  const toggleSelected = (id: string) =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
   const [creating, setCreating] = useState(false);
   const [newCat, setNewCat] = useState(''); // category id the new chat goes into ('' = none)
   const [branch, setBranch] = useState('');
@@ -571,12 +581,13 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rows]);
 
-  const reorder = (fromId: string | null, toId: string) => {
-    if (!fromId || fromId === toId) return;
-    const cur = order.filter((id) => id !== fromId);
+  const reorder = (fromIds: string[], toId: string) => {
+    if (!fromIds.length || fromIds.includes(toId)) return;
+    const moving = new Set(fromIds);
+    const cur = order.filter((id) => !moving.has(id));
     const ti = cur.indexOf(toId);
     if (ti < 0) return;
-    cur.splice(ti, 0, fromId); // drop the dragged chat just before the one it was released on
+    cur.splice(ti, 0, ...fromIds); // drop the dragged chat(s) just before the one they were released on, in their order
     setOrder(cur);
     saveChatOrder(cur);
   };
@@ -659,12 +670,30 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
     setCatName('');
     setCreatingCat(false);
   };
-  const assignTo = (catId: string | null) => {
-    if (dragId.current) assignChat(dragId.current, catId);
-    dragId.current = null;
+  const endChatDrag = () => {
+    dragIds.current = [];
     setDragOverGroup(null);
     setDragOverRow(null);
   };
+  const assignTo = (catId: string | null) => {
+    if (dragIds.current.length) {
+      assignChats(dragIds.current, catId);
+      clearSelected();
+    }
+    endChatDrag();
+  };
+  // Rows top to bottom as shown (group by group when grouped), so a multi-chat drag keeps its on-screen order.
+  const visibleRows = grouped ? groups.flatMap((g) => orderedRows.filter((r) => catOf(r.id) === g.id)) : orderedRows;
+  // A selection only makes sense for the list it was made in.
+  useEffect(clearSelected, [tab, q, project?.name]);
+  useEffect(() => {
+    if (!selected.size) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') clearSelected();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [selected.size]);
 
   // Optimistic (see useChatActions): the row leaves the list at once; the server stops the agent
   // and dev stack in the background. Archiving the chat that's open closes its pane.
@@ -817,45 +846,64 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
         key={r.id}
         draggable={!q && renamingChat !== r.id}
         onDragStart={(e) => {
-          dragId.current = r.id;
+          // Grabbing one of the shift-click-selected chats drags them all; any other row drags alone.
+          const ids = selected.has(r.id) ? visibleRows.filter((x) => selected.has(x.id)).map((x) => x.id) : [r.id];
+          dragIds.current = ids;
           e.dataTransfer.effectAllowed = 'move';
-          e.dataTransfer.setData('text/plain', r.id); // Firefox needs data set to start a drag
+          e.dataTransfer.setData('text/plain', ids.join('\n')); // Firefox needs data set to start a drag
+          if (ids.length > 1) {
+            // The browser's drag image shows only the grabbed row — say how many are moving.
+            const ghost = document.createElement('div');
+            ghost.textContent = `${ids.length} chats`;
+            ghost.className = 'fixed -top-96 left-0 px-2 py-1 rounded border border-accent bg-surface-2 text-ink text-xs mono';
+            document.body.appendChild(ghost);
+            e.dataTransfer.setDragImage(ghost, 12, 12);
+            window.setTimeout(() => ghost.remove(), 0);
+          }
         }}
         onDragOver={(e) => {
           if (q) return;
           e.preventDefault();
-          if (dragId.current && dragId.current !== r.id) setDragOverRow(r.id);
+          if (dragIds.current.length) setDragOverRow(dragIds.current.includes(r.id) ? null : r.id);
         }}
         onDrop={(e) => {
           if (dragCat.current) return; // a group is being dragged — its section's drop handles it
           e.preventDefault();
           e.stopPropagation(); // don't also fire the group's drop
-          const from = dragId.current;
-          if (from && from !== r.id) {
+          const from = dragIds.current;
+          if (from.length && !from.includes(r.id)) {
             reorder(from, r.id);
-            if (catId !== undefined) assignChat(from, catId); // inherit this row's group
+            if (catId !== undefined) assignChats(from, catId); // inherit this row's group
+            clearSelected();
           }
-          dragId.current = null;
-          setDragOverGroup(null);
-          setDragOverRow(null);
+          endChatDrag();
         }}
-        onDragEnd={() => {
-          dragId.current = null;
-          setDragOverGroup(null);
-          setDragOverRow(null);
-        }}
-        onClick={() =>
+        onDragEnd={endChatDrag}
+        onClick={(e) => {
+          if (e.shiftKey && !q) {
+            // Shift-click picks chats to drag together instead of opening one.
+            window.getSelection()?.removeAllRanges(); // shift-click also extends the page's text selection
+            toggleSelected(r.id);
+            return;
+          }
+          clearSelected();
           openChat({
             resume: r.id,
             cwd: r.cwd ?? undefined,
             title: r.title,
             mode: r.mode ?? undefined,
             agent: r.agent ?? undefined,
-          })
-        }
+          });
+        }}
         className={`group relative w-full text-left px-3 py-2 flex items-center gap-2 border-l-2 ${
           q ? 'cursor-pointer' : 'cursor-grab active:cursor-grabbing'
-        } ${r.id === activeSid ? 'bg-surface-2 border-accent' : 'border-transparent hover:bg-surface-2/60'}`}
+        } ${
+          selected.has(r.id)
+            ? 'bg-accent/15 border-accent/60'
+            : r.id === activeSid
+              ? 'bg-surface-2 border-accent'
+              : 'border-transparent hover:bg-surface-2/60'
+        }`}
       >
         {/* Insertion indicator: the dragged chat lands just before this row. */}
         {dragOverRow === r.id && (
@@ -871,8 +919,8 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
           />
         ) : (
           <span
-            onDoubleClick={() => setRenamingChat(r.id)}
-            title="double-click to rename"
+            onDoubleClick={(e) => { if (!e.shiftKey) setRenamingChat(r.id); }}
+            title={q ? 'double-click to rename' : 'double-click to rename · shift-click to select several, then drag to move them together'}
             className="text-xs text-ink truncate flex-1"
           >
             {r.title}
@@ -1177,6 +1225,15 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
           ))}
         </div>
         <span className="text-[10px] text-muted mono">{rows.length}</span>
+        {selected.size > 0 && (
+          <button
+            onClick={clearSelected}
+            title="drag any selected chat to move them all · click (or esc) to clear the selection"
+            className="ml-auto whitespace-nowrap text-[10px] mono text-accent hover:text-ink"
+          >
+            {selected.size} selected ✕
+          </button>
+        )}
       </div>
 
       <div className="px-3 pb-2 relative">
