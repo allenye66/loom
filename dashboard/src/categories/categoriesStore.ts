@@ -219,13 +219,16 @@ export async function restoreCategory(id: string): Promise<string[]> {
   }
 }
 
-/** Assign a chat to a category, or pass null to move it back to Uncategorized. */
-export function assignChat(chatId: string, categoryId: string | null) {
+/** Assign chats to a category, or pass null to move them back to Uncategorized. */
+export function assignChats(chatIds: string[], categoryId: string | null) {
+  if (!chatIds.length) return;
   const assign = { ...state.assign };
-  if (!categoryId) delete assign[chatId];
-  else assign[chatId] = categoryId;
+  for (const id of chatIds) {
+    if (!categoryId) delete assign[id];
+    else assign[id] = categoryId;
+  }
   setLocal({ ...state, assign });
-  void call('PUT', '/categories-assign', { chat_ids: [chatId], category_id: categoryId });
+  void call('PUT', '/categories-assign', { chat_ids: chatIds, category_id: categoryId });
 }
 
 /** Save a new order for some categories after a drag in the sidebar: `ids` = one project's
