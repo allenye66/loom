@@ -727,6 +727,22 @@ be dangerous")` every time — its guard against a link whose visible text diffe
   the deceptive link's hover tooltip showed `https://example.com/evil`; the `javascript:` link had no pointer cursor, no tooltip and opened nothing. (The test browser had stopped delivering animation frames — occluded window — so the page
   needed `requestAnimationFrame` polyfilled with a timer to attach; unrelated to the change.)
 
+## D39 — Search jumps the terminal to what it finds; a "my messages" filter walks everything you sent (2026-12-04)
+The header's `search` used to list read-only snippets of the saved transcript in a full-screen overlay, with no way back into the terminal. Now (`term/searchModel.ts`, `SearchPanel.tsx`):
+- **Click a result (or ↑/↓ + Enter) → the terminal scrolls to that message and flashes it** (the same scroll/flash code as ⌘↑/⌘↓ — `messageNav.goTo`, so a following ⌘↑ continues from there). The list closes and a small **floating bar** takes over
+  (`‹ older  4 / 7  newer ›  · label · list · ✕`, anchored to the terminal area, not the header) so you can keep stepping while you read; "older/newer" skips results the terminal no longer holds. Newest first in the list.
+- **Scope chips: `everything` | `my messages · N`.** "My messages" with an empty box lists every message you typed, newest first, numbered (#n) with its time; typing filters them. It excludes what you didn't type: slash-command wrappers
+  (`<command-name>…`), interrupt markers, and the harness's compaction summary. Transcript items now carry the record's `ts` (additive, `core/sessions.get_transcript`) so each row shows when.
+- **How a transcript hit is found in xterm's scrollback** — the hard part, because the TUI re-wraps text to the pane width, drops markdown markers, collapses tool output and draws pasted blocks as placeholders. Both sides are reduced to **letters and digits only**
+  (`alnum`, any script), which is immune to wrapping, bullets, `**bold**`, backticks and spacing. Your own prompts are matched by their shaded `❯` rows (`findSentMessages`) by text, falling back to position counted from the newest (placeholders). Claude's replies are
+  matched by a ±70-char window around the hit (then ±30, then the message's first 80 chars). A hit inside collapsed tool output or thinking lands on the **tool call it belongs to** (matched by its argument — the command or path — since the tool's *name* differs:
+  `Edit` in the transcript, `Update(...)` on screen) with a "closest match" note. **Repeated text** (two "ok" messages) is disambiguated by counting occurrences back from the END: the terminal may have dropped the oldest scrollback, so counting forward would land on the wrong
+  one; an occurrence that has scrolled out is reported ("older than the scrollback — restart (↻) to bring the whole conversation back") rather than mis-landed. A jump that can't land says why, inline on that row.
+- Needs a pty host (xterm owns the scrollback); a legacy tmux session gets a read-only list. Other agents' prompts have no `❯` rows, so they're matched by text.
+- Verified against REAL claude (haiku/low) with 7 prompts incl. a 3-row wrapped one, two identical "ok"s, a markdown answer, a 70-line answer pushing history into scrollback, and collapsed Bash output: each of the 6+ prompts landed on the right rows (the two "ok"s on their different replies,
+  the wrapped prompt on its first row); `honeydew` landed on the answer's bullet lines (not the prompt that also contains it); short replies ("Noted.", "Got it", "finished") landed on their own rows; `ROW-70` (only in the collapsed output) landed on `Bash(seq 1 80 …)` with "closest match";
+  stepping hit both ends; keyboard selection jumped to the selected row; the bar sits below the header and inside the terminal. Not exercised against a real trimmed scrollback (the "older than the scrollback" branch is logic only).
+
 ## Non-goals
 Rebuilding the agent/session-orchestration commodity layer; running a target repo's
 DB migrations (human-only); remote/multi-machine (local-only); per-worktree dev DBs (D2).

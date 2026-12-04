@@ -984,7 +984,8 @@ def get_one_chat(sid: str) -> dict:
         chat = {**chat, "mode": mode, "agent": agent}
     # `cwd` top-level too: a chat with no transcript yet has no `chat` row, but its task worktree
     # is still where it must open.
-    return {"id": sid, "chat": chat, "mode": mode, "agent": agent, "cwd": _chat_cwd(sid)}
+    # `archived` top-level too: the raw index row has no overlay flags, and the chat header offers "unarchive" for an archived chat that's open.
+    return {"id": sid, "chat": chat, "mode": mode, "agent": agent, "cwd": _chat_cwd(sid), "archived": bool(ov.get("archived"))}
 
 
 def _chat_default_repo(chat: dict) -> str | None:

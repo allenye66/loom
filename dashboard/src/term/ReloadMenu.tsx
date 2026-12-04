@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { useMenuAlign } from './useMenuAlign';
 
 export type ReloadAsk = { working: boolean; draft: boolean };
 
@@ -31,6 +32,7 @@ export function ReloadMenu({
   onRestart: (force: boolean) => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
+  const align = useMenuAlign(open, box, 320);
   useEffect(() => {
     if (!open) return;
     const away = (e: MouseEvent) => {
@@ -74,7 +76,7 @@ export function ReloadMenu({
         {hint && <span className="absolute -top-1 -right-1 w-1.5 h-1.5 rounded-full bg-accent" />}
       </button>
       {open && (
-        <div className="absolute right-0 top-full mt-1.5 w-80 z-50 rounded-lg border border-edge bg-surface shadow-2xl p-1.5 flex flex-col gap-0.5">
+        <div className={`absolute ${align === 'right' ? 'right-0' : 'left-0'} top-full mt-1.5 w-80 max-w-[92vw] z-50 rounded-lg border border-edge bg-surface shadow-2xl p-1.5 flex flex-col gap-0.5`}>
           <button
             className={item}
             onClick={() => {

@@ -1105,7 +1105,7 @@ def get_transcript(sid: str) -> list[dict]:
                 content = (rec.get("message") or {}).get("content")
                 if isinstance(content, str):
                     if content.strip():
-                        items.append({"kind": "user", "text": content})
+                        items.append({"kind": "user", "text": content, "ts": rec.get("timestamp")})
                 elif isinstance(content, list):
                     tool_results = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_result"]
                     if tool_results:
@@ -1132,7 +1132,7 @@ def get_transcript(sid: str) -> list[dict]:
                                 if src.get("type") == "base64" and src.get("data"):
                                     imgs.append({"media_type": src.get("media_type") or "image/png", "data": src["data"]})
                         if txt or imgs:
-                            item = {"kind": "user", "text": txt}
+                            item = {"kind": "user", "text": txt, "ts": rec.get("timestamp")}
                             if imgs:
                                 item["images"] = imgs
                             items.append(item)
@@ -1146,7 +1146,7 @@ def get_transcript(sid: str) -> list[dict]:
                         b.get("text", "") for b in content
                         if isinstance(b, dict) and b.get("type") == "text"
                     ).strip()
-                    items.append({"kind": "error", "text": "⚠ API error — the turn stopped early: " + (etxt or "unknown error")})
+                    items.append({"kind": "error", "text": "⚠ API error — the turn stopped early: " + (etxt or "unknown error"), "ts": rec.get("timestamp")})
                 else:
                     texts, thinks, tools = [], [], []
                     for b in content:
@@ -1167,6 +1167,7 @@ def get_transcript(sid: str) -> list[dict]:
                             "text": "".join(texts),
                             "thinking": "".join(thinks),
                             "tools": tools,
+                            "ts": rec.get("timestamp"),
                         })
     return items
 

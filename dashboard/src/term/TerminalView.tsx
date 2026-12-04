@@ -20,8 +20,12 @@ import { ShellMenu } from './ShellMenu';
 import { BoardChip } from '../board/BoardButtons';
 import { MuteButton, useChatMuted } from '../notify/mute';
 import { usePrScout } from '../chat/usePrScout';
-import { useBrief, type Task } from '../api';
+import { useBrief, useChatActions, type Task } from '../api';
+import { refreshCategories } from '../categories/categoriesStore';
+import { toast } from '../ui/toast';
 import { createMessageNav, type JumpResult } from './messageNav';
+import { JumpBar, SearchPanel, type JumpOutcome, type SearchState } from './SearchPanel';
+import { computeResults, isPrompt, locateInTerminal, targetFor, toolLine, type JumpTarget, type LocateResult } from './searchModel';
 import { captureReadingPosition, restoreReadingPosition } from './readingPosition';
 
 // Drawer open-states (notes, status), remembered across chat switches / reloads (the whole
@@ -147,12 +151,6 @@ function jumpNoteText(r: JumpResult): string | null {
   }
 }
 
-function toolLine(t: any): string {
-  const i = t?.input || {};
-  const arg = i.command ?? i.file_path ?? i.pattern ?? i.path ?? '';
-  return `→ ${t?.name ?? 'tool'}${arg ? ` ${typeof arg === 'string' ? arg : JSON.stringify(arg)}` : ''}`;
-}
-
 /** Read-only, fully selectable view of the conversation (from the saved transcript) — the
  *  workaround for the fullscreen TUI, where you can't drag-select across scroll. Open it,
  *  select any part across as much history as you want, ⌘C, close. */
@@ -191,158 +189,6 @@ function CopyTextPanel({ chatId, onClose }: { chatId: string; onClose: () => voi
             </div>
           ),
         )}
-      </div>
-    </div>
-  );
-}
-
-// --- in-chat search: full-text over the reconstructed transcript (your messages, claude's
-//     replies, thinking, and tool calls/results). Reuses the same /api/chats/:id/transcript
-//     the copy panel loads (shared query cache). ---
-function itemContent(it: any): string {
-  const parts: string[] = [];
-  if (it.text) parts.push(it.text);
-  if (it.thinking) parts.push(it.thinking);
-  for (const t of it.tools ?? []) {
-    parts.push(toolLine(t));
-    if (t.result) parts.push(String(t.result));
-  }
-  return parts.join('\n');
-}
-
-/** A ±ctx-char window around the FIRST match of `q` in `content` (whitespace-collapsed, with
- *  ellipses), plus how many times `q` occurs in the whole message. */
-function makeSnippet(content: string, q: string, ctx = 100): { text: string; count: number } | null {
-  const lower = content.toLowerCase();
-  const ql = q.toLowerCase();
-  const first = lower.indexOf(ql);
-  if (first === -1) return null;
-  let count = 0;
-  for (let p = first; p !== -1; p = lower.indexOf(ql, p + ql.length)) count++;
-  const start = Math.max(0, first - ctx);
-  const end = Math.min(content.length, first + q.length + ctx);
-  let text = content.slice(start, end).replace(/\s+/g, ' ').trim();
-  if (start > 0) text = '… ' + text;
-  if (end < content.length) text += ' …';
-  return { text, count };
-}
-
-/** Render `text` with every (case-insensitive) occurrence of `q` wrapped in a highlight. */
-function Highlighted({ text, q }: { text: string; q: string }) {
-  if (!q) return <>{text}</>;
-  const lower = text.toLowerCase();
-  const ql = q.toLowerCase();
-  const nodes: ReactNode[] = [];
-  let i = 0;
-  let key = 0;
-  for (let idx = lower.indexOf(ql); idx !== -1; idx = lower.indexOf(ql, i)) {
-    if (idx > i) nodes.push(text.slice(i, idx));
-    nodes.push(
-      <mark key={key++} className="bg-warn/30 text-ink rounded-[2px]">
-        {text.slice(idx, idx + q.length)}
-      </mark>,
-    );
-    i = idx + q.length;
-  }
-  if (i < text.length) nodes.push(text.slice(i));
-  return <>{nodes}</>;
-}
-
-const ROLE = (kind: string): [string, string] =>
-  kind === 'user' ? ['you', 'text-accent'] : kind === 'error' ? ['error', 'text-bad'] : ['claude', 'text-muted'];
-
-/** Full-text search over a chat's transcript. Opens as an overlay (like the copy panel); each
- *  result is a role-labelled snippet with the keyword highlighted. Read-only + selectable. */
-function SearchPanel({ chatId, onClose }: { chatId: string; onClose: () => void }) {
-  const { data: items, isLoading } = useQuery({
-    queryKey: ['transcript', chatId],
-    queryFn: () =>
-      fetch(`/api/chats/${chatId}/transcript`).then((r) => r.json()).then((d) => (d.items ?? []) as any[]),
-    refetchOnWindowFocus: false,
-  });
-  const [q, setQ] = useState('');
-  const query = q.trim();
-
-  // Precompute each message's searchable text (and a lowercased copy) once per transcript load,
-  // so per-keystroke filtering is just a substring test — stays instant on large transcripts.
-  const contents = useMemo(() => (items ?? []).map((it) => itemContent(it)), [items]);
-  const contentsLower = useMemo(() => contents.map((c) => c.toLowerCase()), [contents]);
-  const results = useMemo(() => {
-    const out: { it: any; snip: { text: string; count: number }; idx: number }[] = [];
-    if (!query || !items) return out;
-    const ql = query.toLowerCase();
-    for (let idx = 0; idx < items.length; idx++) {
-      if (contentsLower[idx].includes(ql)) {
-        const snip = makeSnippet(contents[idx], query);
-        if (snip) out.push({ it: items[idx], snip, idx });
-      }
-    }
-    return out;
-  }, [items, contents, contentsLower, query]);
-  const totalMatches = results.reduce((n, r) => n + r.snip.count, 0);
-
-  return (
-    <div className="absolute inset-0 z-10 bg-canvas flex flex-col">
-      <div className="flex items-center gap-2 px-4 py-2 border-b border-edge bg-surface shrink-0">
-        <span className="text-[11px] mono text-accent shrink-0">🔍 search chat</span>
-        <input
-          autoFocus
-          value={q}
-          onChange={(e) => setQ(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape') onClose();
-          }}
-          placeholder="keywords…"
-          className="flex-1 mono text-sm px-2.5 py-1 rounded bg-canvas border border-edge outline-none focus:border-accent"
-        />
-        {isLoading && (
-          <span className="inline-flex items-center gap-1.5 text-[11px] mono text-muted shrink-0">
-            <span className="inline-block w-3 h-3 rounded-full border-2 border-edge border-t-accent animate-spin" />
-            loading…
-          </span>
-        )}
-        {!isLoading && query && (
-          <span className="text-[11px] mono text-muted shrink-0">
-            {results.length} msg · {totalMatches} match{totalMatches === 1 ? '' : 'es'}
-          </span>
-        )}
-        <button
-          onClick={onClose}
-          className="text-xs px-2.5 py-1.5 rounded border border-edge text-muted hover:text-ink shrink-0"
-        >
-          close
-        </button>
-      </div>
-      <div className="flex-1 overflow-auto thin-scroll px-5 py-3 text-[12.5px] leading-relaxed select-text">
-        {isLoading && (
-          <div className="flex items-center justify-center gap-2 text-muted mono text-xs py-10">
-            <span className="inline-block w-3.5 h-3.5 rounded-full border-2 border-edge border-t-accent animate-spin" />
-            loading transcript…
-          </div>
-        )}
-        {!isLoading && !query && (
-          <div className="text-muted mono text-xs">
-            Type keywords to search this chat{items && items.length ? ` (${items.length} messages)` : ''} — your
-            messages, claude's replies, thinking, and tool calls/results.
-          </div>
-        )}
-        {!isLoading && query && results.length === 0 && (
-          <div className="text-muted mono text-xs">no matches for “{query}”</div>
-        )}
-        {results.map((r) => {
-          const [label, color] = ROLE(r.it.kind);
-          return (
-            <div key={r.idx} className="py-2 border-b border-edge/40">
-              <div className="flex items-center gap-2 mb-1">
-                <span className={`text-[10px] mono uppercase tracking-wide ${color}`}>{label}</span>
-                {r.snip.count > 1 && <span className="text-[10px] mono text-muted/60">{r.snip.count} matches</span>}
-              </div>
-              <div className="whitespace-pre-wrap break-words text-ink/90">
-                <Highlighted text={r.snip.text} q={query} />
-              </div>
-            </div>
-          );
-        })}
       </div>
     </div>
   );
@@ -403,18 +249,77 @@ export function TerminalView({
 
   // The chat's branch + auto-detected PRs (from the transcript's pr-link records), with live
   // GitHub merge status (open / tests passing / ready to merge / error / merged …).
-  const { data: chatMeta } = useQuery({
+  const { data: chatResp } = useQuery({
     queryKey: ['chat-meta', resume],
-    queryFn: () => fetch(`/api/chats/${resume}`).then((r) => r.json()).then((d) => d.chat),
+    queryFn: () => fetch(`/api/chats/${resume}`).then((r) => r.json()) as Promise<{ chat: any; archived?: boolean }>,
     enabled: !!resume,
     refetchInterval: 30000,
   });
+  const chatMeta = chatResp?.chat;
+  // An archived chat you're looking at gets a one-click unarchive in the header (the sidebar's ⊘ is the other way in).
+  const archived = !!chatResp?.archived;
+  const { patch: patchChat } = useChatActions();
+  const unarchive = () => {
+    if (!resume) return;
+    qc.setQueryData(['chat-meta', resume], (old: typeof chatResp) => (old ? { ...old, archived: false } : old)); // the button goes away at once
+    patchChat.mutate(
+      { id: resume, patch: { archived: false } },
+      {
+        onSuccess: () => void refreshCategories(), // restoring one chat of an archived category brings its category back
+        onError: (e) => {
+          void qc.invalidateQueries({ queryKey: ['chat-meta', resume] });
+          toast(`Couldn’t unarchive the chat: ${e.message}`, { kind: 'err' });
+        },
+        onSettled: () => void qc.invalidateQueries({ queryKey: ['chat-meta', resume] }),
+      },
+    );
+  };
 
   // Drag an image in → save it server-side and type its path into claude's input (mirrors a
   // native terminal's image drop). xterm has no file-drop handling, so we do it on the wrapper.
   const [dragOver, setDragOver] = useState(false);
   const [showText, setShowText] = useState(false); // selectable transcript panel (copy workaround)
-  const [showSearch, setShowSearch] = useState(false); // full-text search over the transcript
+  // In-chat search + jump (D39): the list (SearchPanel), then a floating bar (JumpBar) to step through the results while you read the terminal.
+  const [search, setSearch] = useState<SearchState>({ open: false, q: '', mode: 'all', active: null });
+  const locateRef = useRef<((t: JumpTarget) => LocateResult) | null>(null); // the effect owns xterm; it publishes "find this message and scroll to it"
+  const [jumpMsg, setJumpMsg] = useState<string | null>(null); // a note on the jump bar ("closest match", "nothing older…")
+  const searching = search.open || search.active !== null;
+  const { data: tItems, isLoading: tLoading } = useQuery({
+    queryKey: ['transcript', resume], // shared with the copy-text panel
+    queryFn: () => fetch(`/api/chats/${resume}/transcript`).then((r) => r.json()).then((d) => (d.items ?? []) as any[]),
+    enabled: !!resume && searching,
+    refetchOnWindowFocus: false,
+  });
+  const sResults = useMemo(() => computeResults(tItems, search.q, search.mode), [tItems, search.q, search.mode]);
+  const nPrompts = useMemo(() => (tItems ?? []).filter(isPrompt).length, [tItems]);
+  const locateResult = (i: number): JumpOutcome => {
+    const r = sResults[i];
+    const find = locateRef.current;
+    if (!r || !find) return { ok: false, reason: 'the terminal isn’t ready yet' };
+    const out = find(targetFor(tItems ?? [], r, search.mode === 'mine' ? '' : search.q));
+    return out.ok ? { ok: true, approx: out.approx } : { ok: false, reason: out.reason };
+  };
+  const jumpToResult = (i: number): JumpOutcome => {
+    const out = locateResult(i);
+    if (out.ok) {
+      setSearch((s) => ({ ...s, open: false, active: i })); // hand over to the floating bar
+      setJumpMsg(out.approx ? 'closest match' : null);
+    }
+    return out;
+  };
+  // ‹ older / newer ›: the next result that can actually be found in the terminal's scrollback (older ones may have scrolled out)
+  const stepResult = (dir: -1 | 1) => {
+    const from = search.active ?? (dir > 0 ? -1 : sResults.length);
+    for (let j = from + dir; j >= 0 && j < sResults.length; j += dir) {
+      const out = locateResult(j);
+      if (!out.ok) continue;
+      const skipped = Math.abs(j - from) - 1;
+      setSearch((s) => ({ ...s, active: j }));
+      setJumpMsg(out.approx ? 'closest match' : skipped ? `skipped ${skipped} not in the terminal` : null);
+      return;
+    }
+    setJumpMsg(dir < 0 ? 'nothing older in the terminal' : 'nothing newer in the terminal');
+  };
   // Jump between the messages you sent (term/messageNav.ts). The effect owns the xterm instance,
   // so it publishes the jump function here for the header buttons.
   const jumpRef = useRef<((dir: -1 | 1) => void) | null>(null);
@@ -546,6 +451,14 @@ export function TerminalView({
     jumpRef.current = (dir) => {
       jump(dir);
       term.focus(); // back to the terminal so ⌘↑/⌘↓ and typing keep working after a click
+    };
+    // Search → "jump to this message": find it in the scrollback (term/searchModel.ts), scroll there and flash it. Any pty host; claude's own prompts are
+    // matched by their shaded ❯ rows, everything else by its letters and digits.
+    locateRef.current = (t) => {
+      if (liveBackend !== 'pty') return { ok: false, reason: 'this terminal has no scrollback to jump in (a classic tmux session)' };
+      const r = locateInTerminal(term, t);
+      if (r.ok) nav.goTo(r.row, r.rows, r.context);
+      return r;
     };
     // Undo in claude's input box: ⌘Z (and Ctrl+Z — which would otherwise SUSPEND the agent) send
     // Ctrl+_, claude's own input-undo (verified on 2.1.328: word-granular, and it restores text
@@ -926,6 +839,7 @@ export function TerminalView({
       onScroll.dispose();
       nav.dispose();
       jumpRef.current = null;
+      locateRef.current = null;
       try {
         ws?.close();
       } catch {
@@ -937,11 +851,20 @@ export function TerminalView({
 
   return (
     <div className="flex-1 flex flex-col min-w-0 relative bg-canvas h-full">
-        <header className="border-b border-edge px-5 h-12 flex items-center justify-between shrink-0">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <span className="text-[10.5px] mono px-2 py-0.5 rounded-full border border-accent-dim text-accent shrink-0">
-              ❯ terminal
-            </span>
+        {/* Responsive to the PANE (the sidebar and open drawers change it, not just the window): the controls wrap onto a second row instead of
+            overlapping the title, and the least useful chip drops out when it's narrow. `@container` → the @max-* variants below. */}
+        <header className="@container border-b border-edge px-5 min-h-12 py-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-w-0 flex-1 basis-72">
+            {archived && (
+              <button
+                onClick={unarchive}
+                disabled={patchChat.isPending}
+                title="this chat is archived (its agent was stopped; opening it resumed it) — click to move it back to your active chats"
+                className="text-[10.5px] mono px-2 py-0.5 rounded-full border border-warn/50 text-warn bg-warn/10 hover:bg-warn/20 shrink-0 disabled:opacity-50"
+              >
+                archived · unarchive
+              </button>
+            )}
             {renaming && resume ? (
               <InlineRename
                 value={title ?? ''}
@@ -953,18 +876,18 @@ export function TerminalView({
               <span
                 onDoubleClick={resume ? () => setRenaming(true) : undefined}
                 title={resume ? 'double-click to rename' : undefined}
-                className="mono text-sm text-ink truncate"
+                className="mono text-sm text-ink truncate min-w-0 flex-1 basis-24"
               >
                 {title ?? liveAgent ?? 'session'}
               </span>
             )}
             {liveAgent && (
-              <span className="text-[10px] mono px-1.5 py-0.5 rounded border border-edge text-muted shrink-0">
+              <span className="text-[10px] mono px-1.5 py-0.5 rounded border border-edge text-muted shrink-0 @max-3xl:hidden">
                 {liveAgent}
               </span>
             )}
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center justify-end gap-2 ml-auto max-w-full">
             <UsageChip />
             {resume && (
               <button
@@ -1017,7 +940,7 @@ export function TerminalView({
                   title="jump to your most recent message (⌘↑) — press again for older ones"
                   className="px-2 py-0.5 text-muted hover:text-ink hover:bg-surface-2"
                 >
-                  ↑ my msg
+                  ↑<span className="@max-4xl:hidden"> my msg</span>
                 </button>
                 <button
                   onClick={() => jumpRef.current?.(1)}
@@ -1033,11 +956,11 @@ export function TerminalView({
               <button
                 onClick={() => {
                   setShowText(false);
-                  setShowSearch((v) => !v);
+                  setSearch((s) => (s.open ? { ...s, open: false, active: null } : { ...s, open: true }));
                 }}
-                title="search this chat's messages (full transcript: you, claude, thinking, tool calls & results)"
+                title="search this chat — and jump the terminal to what you find. Switch to “my messages” to walk through everything you sent"
                 className={`text-[11px] mono border rounded px-2 py-0.5 shrink-0 ${
-                  showSearch ? 'border-accent-dim text-accent bg-accent/10' : 'border-edge text-muted hover:text-ink'
+                  search.open || search.active !== null ? 'border-accent-dim text-accent bg-accent/10' : 'border-edge text-muted hover:text-ink'
                 }`}
               >
                 search
@@ -1045,13 +968,13 @@ export function TerminalView({
             )}
             <button
               onClick={() => {
-                setShowSearch(false);
+                setSearch((st) => ({ ...st, open: false, active: null }));
                 setShowText((v) => !v);
               }}
               title="view the conversation as selectable text — copy any part (the fullscreen TUI can't drag-select across scroll)"
               className="text-[11px] mono text-muted hover:text-ink border border-edge rounded px-2 py-0.5 shrink-0"
             >
-              copy text
+              copy<span className="@max-4xl:hidden"> text</span>
             </button>
             <ShellMenu cwd={cwd} />
             {resume && <MuteButton id={resume} muted={chatMuted} />}
@@ -1106,6 +1029,18 @@ export function TerminalView({
                 </div>
               </div>
             )}
+            {!search.open && search.active !== null && sResults[search.active] && (
+              <JumpBar
+                label={search.mode === 'mine' ? (search.q.trim() ? `your messages · “${search.q.trim()}”` : 'your messages') : `“${search.q.trim()}”`}
+                pos={search.active}
+                total={sResults.length}
+                note={jumpMsg}
+                onOlder={() => stepResult(-1)}
+                onNewer={() => stepResult(1)}
+                onList={() => setSearch((s) => ({ ...s, open: true }))}
+                onClose={() => setSearch((s) => ({ ...s, active: null }))}
+              />
+            )}
             {jumpNote && (
               <div
                 key={jumpNote.id}
@@ -1155,7 +1090,19 @@ export function TerminalView({
         )}
 
         {showText && resume && <CopyTextPanel chatId={resume} onClose={() => setShowText(false)} />}
-        {showSearch && resume && <SearchPanel chatId={resume} onClose={() => setShowSearch(false)} />}
+        {search.open && resume && (
+          <SearchPanel
+            state={search}
+            setState={setSearch}
+            results={sResults}
+            nPrompts={nPrompts}
+            nItems={tItems?.length ?? 0}
+            loading={tLoading}
+            canJump={backend !== 'tmux'}
+            onJump={jumpToResult}
+            onClose={() => setSearch((s) => ({ ...s, open: false, active: null }))}
+          />
+        )}
         <MentionPicker handleRef={mentionRef} sendRef={inputSendRef} chatId={resume} />
     </div>
   );

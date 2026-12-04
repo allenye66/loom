@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from '../ui/toast';
+import { useMenuAlign } from './useMenuAlign';
 
 type Pr = {
   number: number;
@@ -28,6 +29,7 @@ export function ShellMenu({ cwd }: { cwd?: string }) {
   const [busy, setBusy] = useState<string | null>(null); // 'here' | 'pr<N>' while something is opening
   const box = useRef<HTMLDivElement>(null);
   const qc = useQueryClient();
+  const align = useMenuAlign(open, box, 480);
 
   useEffect(() => {
     if (!open) return;
@@ -102,10 +104,10 @@ export function ShellMenu({ cwd }: { cwd?: string }) {
         title="open a plain shell (native Terminal) in this worktree — or on the branch of any open PR"
         className={`text-[11px] mono border rounded px-2 py-0.5 ${open ? 'border-accent-dim text-accent bg-accent/10' : 'text-muted hover:text-ink border-edge'}`}
       >
-        ⧉ terminal
+        ⧉<span className="@max-4xl:hidden"> terminal</span>
       </button>
       {open && (
-        <div className="absolute right-0 top-full mt-1.5 w-[30rem] max-w-[92vw] max-h-[72vh] z-50 rounded-lg border border-edge bg-surface shadow-2xl flex flex-col overflow-hidden">
+        <div className={`absolute ${align === 'right' ? 'right-0' : 'left-0'} top-full mt-1.5 w-[30rem] max-w-[92vw] max-h-[72vh] z-50 rounded-lg border border-edge bg-surface shadow-2xl flex flex-col overflow-hidden`}>
           <button
             onClick={openHere}
             disabled={!!busy}

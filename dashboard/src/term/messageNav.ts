@@ -73,6 +73,8 @@ export function findSentMessages(term: Terminal): SentMessage[] {
 export interface MessageNav {
   /** Older (-1) or newer (+1) message. Newer than the newest returns to live output. */
   step(dir: -1 | 1): JumpResult;
+  /** Scroll to a known buffer row (a search hit): `context` rows above it stay visible, the `rows` it spans flash, and a following ⌘↑/⌘↓ continues from here. */
+  goTo(row: number, rows: number, context?: number): void;
   /** Forget the jump position (call when the buffer is wholesale replaced, e.g. a snapshot). */
   reset(): void;
   dispose(): void;
@@ -156,6 +158,15 @@ export function createMessageNav(term: Terminal, beforeScroll: () => void): Mess
       if (marker) anchor = { marker, viewportY: top };
       highlight(m);
       return { kind: 'message', index: i + 1, total: msgs.length };
+    },
+    goTo(row, rows, context = 1) {
+      const top = Math.max(0, Math.min(row - context, term.buffer.active.baseY));
+      beforeScroll();
+      scrollToLineExact(term, top);
+      clearAnchor();
+      const marker = markRow(row);
+      if (marker) anchor = { marker, viewportY: top };
+      highlight({ row, rows });
     },
     reset,
     dispose: reset,
