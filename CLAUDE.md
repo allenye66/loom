@@ -57,6 +57,7 @@ Full code map + data flow + the WS protocol: **`docs/ARCHITECTURE.md`**.
 
 ## Key conventions / gotchas (don't relearn these the hard way)
 
+- **Never trust or signal a `.pid` sidecar's PID on its own** — PIDs get recycled and macOS has no `/proc`; `pty_server.daemon_state` proves a PID is *this socket's* daemon from its argv (D41), and `kill_session` signals nothing it can't prove.
 - **Terminal sessions run on the pty host** — it needs no tmux (a detached
   `pty_server` daemon keeps `claude` alive across loom restarts); the legacy **classic
   tmux** host only drives a still-live old session. Both scrub `CLAUDECODE`/`CLAUDE_CODE_*`

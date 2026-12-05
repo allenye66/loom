@@ -764,6 +764,22 @@ answer loom already held, an API call each time. Now they're told, three ways (`
 - **Test-harness trap:** an isolated server started with `uvicorn.run(...)` instead of `loom serve` doesn't set `LOOM_API_URL` (`cli.py` does), so the agents' `loom` CLI and hooks fall back to :8787 — the *real* loom — and fail with a 404 for any new endpoint.
   The first A/B run was wasted on that; set `LOOM_API_URL=http://127.0.0.1:<port>` in the server's own environment.
 
+## D41 — A pty daemon is identified by its argv, never by "some process has that PID" (2026-12-05)
+`is_session_alive` / `kill_session` (`core/pty_server.py`) decide whether a chat's daemon is running from a `.pid` sidecar. The sidecar outlives its daemon (crash, reboot, `kill -9`) and the OS recycles PIDs; the PID-reuse guard read
+`/proc/<pid>/cmdline`, which **macOS doesn't have**, so there it fell through to "a live PID is good enough". Consequences, reproduced with a throwaway `sleep` standing in for the recycled PID: a stale sidecar read as a live daemon (so
+`_ensure_daemon` would *attach* to nothing instead of starting the agent), and `kill_session` — archive, ↻ restart — sent SIGTERM then SIGKILL to the unrelated process group. It was not hypothetical: on the real `~/.loom/pty-sockets`
+(232 sockets) two stale sidecars pointed at live system processes (`AuthenticationServicesAgent`, a MacinTalk plug-in).
+- **`daemon_state(pid, socket)`** reads the process's argv — macOS: `sysctl(KERN_PROCARGS2)` through `ctypes` (stdlib, no `ps` subprocess, no psutil, ~0.1 ms); Linux: `/proc/<pid>/cmdline` — and returns **True** only if it names a `pty_server` and, after it, **this exact socket**
+  (compared by `realpath`: `/tmp` vs `/private/tmp`, `//`, `../` must not make a live daemon look foreign — a false "dead" would start a *second* agent on the same session), **False** if readable and something else (including *another chat's* daemon — a stale sidecar can name
+  a live pty_server of a different socket), **None** if it can't tell (gone, a zombie, another user's process).
+- `is_session_alive` = True only for True. `kill_session` signals **only a proven daemon** (None/False → just clean the files: fail closed), **repeats the proof before the SIGKILL** (the 5 s grace is long enough for the daemon to exit and its PID to be reused), signals the process
+  **group only if the daemon leads it** (`pgid == pid`, as `start_new_session` makes it; otherwise just the process), and rejects sidecar PIDs ≤ 1 (`kill(0, …)` would hit loom's own group).
+- **A broken reader can't make live sessions look dead:** `_argv_supported()` self-tests the reader on the current process once; if it can't read argv here (no `/proc`, no sysctl, ctypes failure) the old "live PID is enough" behaviour stays. One immediate retry on a failed read.
+- **Verified** (real daemons, decoys, a SIGTERM-ignoring fake): 34 checks — a recycled PID that's an unrelated process, another chat's daemon, a zombie, dead/garbage/0/1/negative sidecars, SIGTERM ignored → SIGKILL after ~5 s, PID reused *inside* the grace window → no SIGKILL, a daemon that
+  isn't its group's leader, daemons we didn't spawn, the `/proc` parser on a fixture, the legacy fallback, and every real socket on this machine vs `ps` (old logic wrong on 2, new on 0). End to end through the real server: `/start` reuses a live daemon (no duplicate), archive stops a daemon the server
+  didn't spawn and removes its files. **Not exercised: a real Linux host** — the `/proc` branch is tested on a fixture only, and the match is now stricter there than the old `b"pty_server" in cmdline` (argv must also name the socket).
+- Found by a note Allen left himself ("on macOS, read the process's arguments through sysctl, no new dependency"); that fix wasn't in this tree, so it was sanity-checked first (hazard reproduced) and then built here.
+
 ## Non-goals
 Rebuilding the agent/session-orchestration commodity layer; running a target repo's
 DB migrations (human-only); remote/multi-machine (local-only); per-worktree dev DBs (D2).

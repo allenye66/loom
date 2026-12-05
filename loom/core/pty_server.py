@@ -32,6 +32,8 @@ CLI:
 from __future__ import annotations
 
 import argparse
+import ctypes
+import ctypes.util
 import errno
 import fcntl
 import logging
@@ -769,13 +771,98 @@ class PtyServer:
         log.info("pty_server cleaned up: socket=%s", self.socket_path)
 
 
+# --- is this PID really OUR daemon? --------------------------------------------
+# A `.pid` sidecar outlives its daemon (crash, reboot, kill -9), and the OS recycles PIDs — so "a process with that PID exists" proves nothing,
+# and signalling it can kill an unrelated process (macOS has no /proc, so the old check trusted any live PID). Read the process's argv instead:
+# a pty_server is `python -m loom.core.pty_server <socket> …`, so its argv names this exact socket.
+_libc = None
+_argmax = 0
+
+
+def _darwin_argv(pid: int) -> list[str] | None:
+    """argv of `pid` on macOS via sysctl(KERN_PROCARGS2) — ctypes, stdlib only, no subprocess (~0.08 ms). None if unreadable (gone, a zombie, not ours)."""
+    global _libc, _argmax
+    try:
+        if _libc is None:
+            _libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        if not _argmax:
+            mib2 = (ctypes.c_int * 2)(1, 8)  # CTL_KERN, KERN_ARGMAX
+            val = ctypes.c_int()
+            sz = ctypes.c_size_t(ctypes.sizeof(val))
+            _argmax = val.value if _libc.sysctl(mib2, 2, ctypes.byref(val), ctypes.byref(sz), None, 0) == 0 and val.value > 0 else 262144
+        buf = ctypes.create_string_buffer(_argmax)
+        size = ctypes.c_size_t(_argmax)
+        mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2, pid
+        if _libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0 or size.value < 8:
+            return None
+        data = buf.raw[: size.value]
+    except (OSError, AttributeError, TypeError, ValueError):
+        return None
+    argc = struct.unpack("i", data[:4])[0]
+    rest = data[4:]
+    try:
+        i = rest.index(b"\0")  # skip the exec path…
+    except ValueError:
+        return None
+    while i < len(rest) and rest[i] == 0:  # …and its NUL padding
+        i += 1
+    parts = rest[i:].split(b"\0")[:argc]
+    return [x.decode("utf-8", "replace") for x in parts] if argc > 0 and len(parts) == argc else None
+
+
+def _linux_argv(pid: int, proc: str = "/proc") -> list[str] | None:
+    """argv of `pid` from /proc/<pid>/cmdline. None if unreadable or empty (a zombie has an empty cmdline)."""
+    try:
+        raw = Path(f"{proc}/{pid}/cmdline").read_bytes()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    return [x.decode("utf-8", "replace") for x in raw.rstrip(b"\0").split(b"\0")]
+
+
+def _proc_argv(pid: int) -> list[str] | None:
+    if sys.platform == "darwin":
+        return _darwin_argv(pid)
+    if os.path.isdir("/proc"):
+        return _linux_argv(pid)
+    return None
+
+
+_argv_ok: bool | None = None
+
+
+def _argv_supported() -> bool:
+    """Can this machine tell us a process's argv at all? Checked once, on ourselves. If not (no /proc, no sysctl, ctypes broken) we keep the old
+    "a live PID has to be good enough" — a broken reader must never make every live session look dead (that would start a duplicate agent)."""
+    global _argv_ok
+    if _argv_ok is None:
+        _argv_ok = _proc_argv(os.getpid()) is not None
+    return _argv_ok
+
+
+def daemon_state(pid: int, socket_path: str) -> bool | None:
+    """Is `pid` the pty_server serving `socket_path`?  True — its argv names a pty_server and, after it, this exact socket (compared by realpath, so
+    /tmp vs /private/tmp or a doubled slash can't make a live daemon look foreign).  False — readable, and it's something else.
+    None — can't tell (gone, a zombie, another user's process, or this platform can't read argv)."""
+    argv = _proc_argv(pid) or _proc_argv(pid)  # one retry: a transient read failure must not read as "not ours"
+    if argv is None:
+        return None
+    j = next((k for k, a in enumerate(argv) if "pty_server" in a), None)
+    if j is None:
+        return False
+    want = os.path.realpath(socket_path)
+    return any(os.path.realpath(a) == want for a in argv[j + 1:])
+
+
 # --- liveness (used by PtyTerminalSession to decide spawn-vs-reconnect) --------
 def is_session_alive(socket_path: str | None) -> bool:
     """True iff a pty_server is running for this socket path. Read-only, safe to
     call from any thread.
 
     Chain (any failure => False): socket file exists -> PID sidecar readable +
-    int -> PID alive -> cmdline is a pty_server (guards against PID reuse).
+    int (> 1) -> PID alive -> its argv is a pty_server for THIS socket (guards
+    against PID reuse; see daemon_state).
     """
     if not socket_path or not os.path.exists(socket_path):
         return False
@@ -784,6 +871,8 @@ def is_session_alive(socket_path: str | None) -> bool:
             pid = int(f.read().strip())
     except (FileNotFoundError, ValueError, OSError):
         return False
+    if pid <= 1:
+        return False  # never a daemon — and kill(0, …) would hit our own process group
     if hasattr(os, "pidfd_open"):
         try:
             fd = os.pidfd_open(pid)  # type: ignore[attr-defined]
@@ -799,13 +888,9 @@ def is_session_alive(socket_path: str | None) -> bool:
             return False
         except OSError:
             return False
-    try:
-        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
-    except FileNotFoundError:
-        return not Path("/proc").is_dir()   # no /proc (macOS) -> PID-alive is enough
-    except OSError:
-        return True
-    return b"pty_server" in cmdline
+    if not _argv_supported():
+        return True  # this platform can't tell us more than "the PID is alive"
+    return daemon_state(pid, socket_path) is True
 
 
 def _has_exited(pid: int) -> bool:
@@ -825,43 +910,52 @@ def _has_exited(pid: int) -> bool:
     return False
 
 
+def _signal_daemon(pid: int, sig: int) -> None:
+    """Signal the daemon's process group — but only if it leads one (it's started with start_new_session, so pgid == pid); otherwise just the
+    process, never a group that something else shares."""
+    try:
+        if os.getpgid(pid) == pid:
+            os.killpg(pid, sig)
+        else:
+            os.kill(pid, sig)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+
 def kill_session(socket_path: str | None):
     """Stop a pty_server by socket path (SIGTERM the pgroup, wait, SIGKILL,
-    unlink files). Works whether or not we're the spawning process (see _has_exited)."""
+    unlink files). Works whether or not we're the spawning process (see _has_exited).
+
+    Signals only a process it can PROVE is this socket's daemon (daemon_state): a stale sidecar whose PID the OS recycled must never get a signal.
+    Unreadable counts as "not proven" (fail closed). The proof is repeated before the SIGKILL — the 5 s wait is long enough for the daemon to exit
+    and its PID to be reused."""
     if not socket_path:
         return
     pid_file = socket_path + ".pid"
     try:
         with open(pid_file) as f:
             pid = int(f.read().strip())
-        # Guard against PID reuse before killing.
-        try:
-            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
-            if b"pty_server" not in cmdline:
-                pid = None  # not ours anymore — just clean files below
-        except (FileNotFoundError, OSError):
-            pass
-        if pid is not None:
-            try:
-                os.killpg(os.getpgid(pid), signal.SIGTERM)
-            except (ProcessLookupError, OSError):
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-            terminated = False
-            for _ in range(50):     # 5 s
-                if _has_exited(pid):
-                    terminated = True
-                    break
-                time.sleep(0.1)
-            if not terminated:
-                try:
-                    os.killpg(os.getpgid(pid), signal.SIGKILL)
-                except (ProcessLookupError, OSError):
-                    pass
-    except (FileNotFoundError, ValueError):
-        pass
+    except (FileNotFoundError, ValueError, OSError):
+        pid = 0
+
+    def ours() -> bool:
+        return daemon_state(pid, socket_path) is True if _argv_supported() else True
+
+    if pid > 1 and ours():
+        _signal_daemon(pid, signal.SIGTERM)
+        terminated = False
+        for _ in range(50):     # 5 s
+            if _has_exited(pid):
+                terminated = True
+                break
+            time.sleep(0.1)
+        if not terminated and ours():
+            _signal_daemon(pid, signal.SIGKILL)
     for p in (socket_path, pid_file):
         try:
             os.unlink(p)
