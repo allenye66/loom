@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -110,6 +111,30 @@ def _rollup_checks(rollup) -> str:
     return "pass" if states else "none"
 
 
+def _rollup_names(rollup) -> tuple[list[str], list[str]]:
+    """(failing, pending) check names from a statusCheckRollup — de-duplicated, in rollup order, same classification as `_rollup_checks`.
+    What an agent otherwise runs `gh pr checks` to find out."""
+    failing: list[str] = []
+    pending: list[str] = []
+    if not isinstance(rollup, list):
+        return failing, pending
+    for c in rollup:
+        if not isinstance(c, dict):
+            continue
+        name = (c.get("name") or c.get("context") or c.get("workflowName") or "").strip()
+        concl = (c.get("conclusion") or c.get("state") or "").upper()
+        status = (c.get("status") or "").upper()
+        if not name:
+            continue
+        if concl in _FAIL:
+            if name not in failing:
+                failing.append(name)
+        elif status in ("IN_PROGRESS", "QUEUED", "PENDING") or concl == "PENDING" or (not concl and status != "COMPLETED"):
+            if name not in pending:
+                pending.append(name)
+    return failing, pending
+
+
 def _rollup_status(state: str, draft: bool, checks: str, mss: str, mergeable: str) -> str:
     """Coarse PR status for the UI: merged | closed | draft | error | ready | passing | running |
     unmerged. `mss` = mergeStateStatus (CLEAN means GitHub considers it ready to merge)."""
@@ -137,12 +162,15 @@ def pr_status(repo: str | None, number: str | int) -> dict:
     checks ∈ pass | fail | pending | none | unknown   (CI rollup)
     status ∈ merged | closed | draft | error | ready | passing | running | unmerged | unknown
              (the coarse merge-readiness shown in the UI)
+    plus `review` (APPROVED | CHANGES_REQUESTED | REVIEW_REQUIRED | None), `failing` / `pending` (check names) and
+    `checked_at` (epoch seconds this was fetched from GitHub; None if the lookup failed).
     Cached for _TTL seconds per (repo, number).
     """
     url = f"https://github.com/{repo}/pull/{number}" if repo else None
     base = {"number": number, "repo": repo, "url": url, "state": "unknown", "branch": None,
             "head_sha": None, "base_branch": None, "mergeable": None, "created_at": None,
-            "title": None, "draft": False, "merged": False, "checks": "unknown", "status": "unknown"}
+            "title": None, "draft": False, "merged": False, "checks": "unknown", "status": "unknown",
+            "review": None, "failing": [], "pending": [], "checked_at": None}
     if not repo:
         return base
     key = (repo, str(number))
@@ -151,7 +179,7 @@ def pr_status(repo: str | None, number: str | int) -> dict:
     if hit and now - hit[0] < _TTL_BY_STATE.get(hit[1].get("state"), _TTL):
         return hit[1]
     data = _gh_json(["pr", "view", str(number), "--repo", repo, "--json",
-                     "number,state,title,url,isDraft,mergedAt,mergeable,mergeStateStatus,statusCheckRollup,headRefName,headRefOid,baseRefName,createdAt"])
+                     "number,state,title,url,isDraft,mergedAt,mergeable,mergeStateStatus,statusCheckRollup,headRefName,headRefOid,baseRefName,createdAt,reviewDecision"])
     if isinstance(data, dict):
         merged = bool(data.get("mergedAt"))
         st = (data.get("state") or "").lower()  # gh: OPEN | CLOSED | MERGED
@@ -160,7 +188,12 @@ def pr_status(repo: str | None, number: str | int) -> dict:
         checks = _rollup_checks(data.get("statusCheckRollup"))
         mss = (data.get("mergeStateStatus") or "").upper()        # CLEAN/BLOCKED/BEHIND/DIRTY/UNKNOWN
         mergeable = (data.get("mergeable") or "").upper()          # MERGEABLE/CONFLICTING/UNKNOWN
+        failing, pending = _rollup_names(data.get("statusCheckRollup"))
         base.update({
+            "review": (data.get("reviewDecision") or "").upper() or None,
+            "failing": failing[:8],
+            "pending": pending[:8],
+            "checked_at": time.time(),
             "url": data.get("url") or base["url"],
             "title": data.get("title"),
             "branch": data.get("headRefName"),
@@ -176,6 +209,42 @@ def pr_status(repo: str | None, number: str | int) -> dict:
         })
     _cache[key] = (now, base)
     return base
+
+
+def peek(repo: str | None, number: str | int) -> dict | None:
+    """The last status this process fetched for a PR, of ANY age — never asks GitHub. For hot paths (a hook runs on every message) that must not wait
+    on `gh`; pair with `refresh_soon` so the next call is fresher. None if it was never fetched (or the lookup failed)."""
+    hit = _cache.get((repo or "", str(number)))
+    if not hit or hit[1].get("state") == "unknown":
+        return None
+    return hit[1]
+
+
+_refreshing: set[str] = set()
+_refresh_lock = threading.Lock()
+
+
+def refresh_soon(keys: list[str]) -> None:
+    """Re-fetch "owner/repo#n" PR statuses on a background thread (de-duplicated; returns at once). `pr_status` still honours its own cache TTL."""
+    with _refresh_lock:
+        todo = [k for k in keys if k not in _refreshing]
+        _refreshing.update(todo)
+    if not todo:
+        return
+
+    def run() -> None:
+        try:
+            for k in todo:
+                repo, _, n = k.rpartition("#")
+                try:
+                    pr_status(repo, int(n))
+                except Exception:  # noqa: BLE001 — a background refresh must never raise
+                    pass
+        finally:
+            with _refresh_lock:
+                _refreshing.difference_update(todo)
+
+    threading.Thread(target=run, name="pr-refresh", daemon=True).start()
 
 
 # --- which PRs a chat CREATED -------------------------------------------------------

@@ -743,6 +743,27 @@ The header's `search` used to list read-only snippets of the saved transcript in
   the wrapped prompt on its first row); `honeydew` landed on the answer's bullet lines (not the prompt that also contains it); short replies ("Noted.", "Got it", "finished") landed on their own rows; `ROW-70` (only in the collapsed output) landed on `Bash(seq 1 80 …)` with "closest match";
   stepping hit both ends; keyboard selection jumped to the selected row; the bar sits below the header and inside the terminal. Not exercised against a real trimmed scrollback (the "older than the scrollback" branch is logic only).
 
+## D40 — loom tells agents the GitHub status of their PRs, so they stop polling `gh` (2026-12-05)
+loom already syncs every chat's PRs from GitHub (the dashboard's chips, the radar, the scout — all through the cached `github.pr_status`). Agents didn't know that, so they kept running `gh pr view|checks|status` themselves — the same
+answer loom already held, an API call each time. Now they're told, three ways (`core/prnote.py`):
+- **The harness note** (`core/runtime.py`) says loom tracks the status of the chat's PRs and not to run `gh pr view|checks|status` just to see where a PR stands — keep `gh` for what loom doesn't hold (a check's log, review comments, the diff).
+- **`loom pr status [ref…]`** (`GET /api/prs/status`) answers instantly from the same cache, for this chat's PRs or any PR ref (`--chat` for another chat, `--json`); `loom whoami` prints a `pr status` line. A malformed ref is reported, not dropped.
+- **A change is attached to the agent's next message** (`prnote.note`, called from `workspace.prompt_context` for **every** chat — the early return for uncategorised chats used to skip everything but notify-answers): checks failing/passing (with the check
+  *names*), a review landing or changes requested, a merge conflict, merged/closed. **Once per change** — the signature is `status | review | failing-check-names`, kept per chat+agent-session in `ctx_state`, so "running → running" isn't news and a restarted
+  agent hears the current state again. A merged/closed PR is mentioned once, then never.
+- **A hook must never wait on `gh`.** `note` only *peeks* at the cache (`github.peek`) and, if an entry is missing or older than 90 s, refreshes it on a background thread (`github.refresh_soon`, de-duplicated) for the next message. Consequences, deliberately accepted:
+  the *first* message after a PR is first seen carries nothing (the note arrives one message later), and a change is only delivered when the user next writes (the hook is `UserPromptSubmit`) — an agent mid-turn isn't pushed anything; it can ask `loom pr status`.
+- `pr_status` grew `review` (`reviewDecision`), `failing` / `pending` check names (same classification as the chip's `checks`) and `checked_at`; additive, nothing that read it changed. `prlink.chat_pr_keys(cached_only=True)` is the no-network variant for the hook.
+- **No UI, and no promised cadence.** Only chats the dashboard shows and categories the radar covers are refreshed every minute; for everything else the cache fills when a message or `loom pr status` asks (≤ the 60 s TTL). So the agent-facing text says
+  loom *tracks* the status, never "once a minute".
+- Only the chat's **own** PRs (created / scouted / pinned — `prlink.chat_pr_keys`); other people's PRs the agent is reviewing need `loom pr status <ref>`.
+- **Verified.** 52 checks against a fake `gh` (counts calls, can sleep): `note()` returned in <0.4 s while `gh` took 1.5 s; an unchanged state costs nothing and makes no `gh` call; both the categorised, uncategorised and `@@`-mention paths deliver it, and it
+  coexists with a `loom notify` answer in one `<loom-context>`; the HTTP endpoint and the CLI (inside/outside a chat, bad ref, loom down) behave. **A/B with REAL claude (haiku/low), same two questions about a pinned PR** (checks failing, then a fix lands):
+  old behaviour → the agent ran `gh pr view …` both times (2 calls); with D40 → it ran `loom pr status` both times and **0** `gh` calls, answering "per loom's GitHub sync from 3 seconds ago"; the per-message note reached it on both messages. n = 1 per arm on a cheap model against a
+  fake `gh` — it shows the guidance steers an agent, not a rate.
+- **Test-harness trap:** an isolated server started with `uvicorn.run(...)` instead of `loom serve` doesn't set `LOOM_API_URL` (`cli.py` does), so the agents' `loom` CLI and hooks fall back to :8787 — the *real* loom — and fail with a 404 for any new endpoint.
+  The first A/B run was wasted on that; set `LOOM_API_URL=http://127.0.0.1:<port>` in the server's own environment.
+
 ## Non-goals
 Rebuilding the agent/session-orchestration commodity layer; running a target repo's
 DB migrations (human-only); remote/multi-machine (local-only); per-worktree dev DBs (D2).

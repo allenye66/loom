@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Header, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
@@ -41,6 +41,7 @@ from loom.core import (
     artifacts,
     prbranches,
     prlink,
+    prnote,
     prscout,
     sessindex,
     registry,
@@ -1027,6 +1028,19 @@ def chat_prs(sid: str) -> dict:
         repo, _, n = key.rpartition("#")
         out.append({**github.pr_status(repo, int(n)), "source": source})
     return {"branch": chat.get("branch"), "prs": out}
+
+
+@router.get("/prs/status")
+async def prs_status(
+    ref: list[str] = Query(default=[]), chat: str | None = None, x_loom_chat: str | None = Header(None),
+) -> dict:
+    """The GitHub status of PRs, from loom's own (cached) sync — what `loom pr status` prints, so an agent needn't run `gh pr view|checks|status` (D40).
+    `ref`s (URL / owner/repo#n / n) if given, else the PRs of `chat` (default: the caller's chat — X-Loom-Chat). Each carries `text`, a one-line summary."""
+    cid = sessions.canonical_id(chat or x_loom_chat) if (chat or x_loom_chat) else None
+    default_repo = None
+    if cid:
+        default_repo = _chat_default_repo(sessions.get_chat(cid) or {})
+    return {"chat": cid, "prs": await run_in_threadpool(prnote.live_statuses, cid, ref or None, default_repo)}
 
 
 class FindPrIn(BaseModel):

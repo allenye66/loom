@@ -39,6 +39,11 @@ artifact_app = typer.Typer(
     add_completion=False,
     help="Log and find the things a chat produced — HTML reports, published claude.ai artifacts/docs, decks, PDFs, preview URLs.",
 )
+pr_app = typer.Typer(
+    no_args_is_help=True,
+    add_completion=False,
+    help="GitHub status of PRs, from loom's own sync — no `gh` call needed.",
+)
 index_app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
@@ -881,6 +886,30 @@ def find_pr(
         print(f"\nto narrow it down: {res['narrow_down']}   (answer with --refine \"…\")")
 
 
+@pr_app.command("status")
+def pr_status_cmd(
+    refs: list[str] = typer.Argument(None, help="PR URL / owner/repo#N / N — default: this chat's own PRs"),
+    chat: str = typer.Option(None, "--chat", "-c", help="another chat's PRs (id / name; `self` = this chat)"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """The GitHub status of PRs — open / draft / checks passing|running|failing (which ones) / mergeable / review / merged — straight from loom's
+    own sync (the same data as the dashboard's PR chips; never older than ~a minute when asked). Instant when cached, and it spares GitHub API calls:
+    use it INSTEAD of `gh pr view|checks|status` to see state. Keep `gh` for what loom doesn't hold (check logs, comments, the diff)."""
+    cid = _World().resolve(chat)["id"] if chat else _self_id()
+    if not refs and not cid:
+        _die("not inside a loom chat — pass a PR (URL / owner/repo#N) or --chat")
+    r = _api("GET", "/prs/status", params={k: v for k, v in {"ref": list(refs or []), "chat": cid}.items() if v})
+    prs = r["prs"]
+    if as_json:
+        _out_json(prs)
+        return
+    if not prs:
+        print("no PRs found for " + ("those refs" if refs else "this chat yet") + " — pass a PR URL or owner/repo#N; loom learns a chat's PRs when it opens one")
+        return
+    for p in prs:
+        print(p["text"] + (f"   {p['url']}" if p.get("url") else ""))
+
+
 @artifact_app.command("add")
 def artifact_add(
     ref: str = typer.Argument(..., help="a file path (relative = your worktree) or a URL"),
@@ -980,6 +1009,17 @@ def whoami(as_json: bool = typer.Option(False, "--json")) -> None:
         return
     _print_meta(w, c)
     _print_workspace(sid)
+    _print_pr_status(sid)
+
+
+def _print_pr_status(sid: str) -> None:
+    """This chat's PRs with their live status (loom's synced copy — `loom pr status`). Quiet if it has none or the lookup fails."""
+    try:
+        prs = _api("GET", "/prs/status", params={"chat": sid})["prs"]
+    except (typer.Exit, SystemExit):
+        return
+    for i, p in enumerate(prs):
+        print(f"{'pr status' if i == 0 else '':<11} {p['text']}")
 
 
 def _print_workspace(sid: str) -> None:
@@ -989,7 +1029,7 @@ def _print_workspace(sid: str) -> None:
         return
     b = ws["board"]
     if not b.get("enabled"):
-        print(f"{'board':<11} off — the user hasn't enabled a message board for this category (only they can; message chats with `loom chats send`)")
+        print(f"{'board':<11} off — the user turned this category's message board off (only they can turn it back on; message chats with `loom chats send`)")
     else:
         print(f"{'board':<11} on — {b['posts']} post{'s' if b['posts'] != 1 else ''}, {b['unread']} unread — `loom board read`")
     others = ", ".join(f"{s['name']} ({s['id'][:8]})" for s in ws["siblings"][:12]) or "no one else yet"

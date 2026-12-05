@@ -22,9 +22,10 @@ from loom.core import github, sessions
 _RANK = {"created": 0, "scouted": 1, "pinned": 2, "branch": 3}
 
 
-def chat_pr_keys(raw_row: dict | None, ov: dict, default_repo: str | None = None) -> dict[str, str]:
+def chat_pr_keys(raw_row: dict | None, ov: dict, default_repo: str | None = None, *, cached_only: bool = False) -> dict[str, str]:
     """{"owner/repo#n": evidence} for the PRs one chat owns by created / scouted / pinned evidence
-    (the strongest wins; ones the user removed are dropped). `raw_row` is the chat's index row."""
+    (the strongest wins; ones the user removed are dropped). `raw_row` is the chat's index row.
+    `cached_only`: never ask GitHub (hot paths — a hook) — "created" PRs come from what the on-disk createdAt cache already knows."""
     raw = raw_row or {}
     out: dict[str, str] = {}
     for k in ov.get("prs_pinned") or []:
@@ -37,7 +38,7 @@ def chat_pr_keys(raw_row: dict | None, ov: dict, default_repo: str | None = None
         out[k] = "scouted"
     seen = raw.get("pr_seen") or {}
     if seen:
-        for k in github.created_prs(seen, raw.get("tool_windows") or []):
+        for k in (github.created_prs_cached if cached_only else github.created_prs)(seen, raw.get("tool_windows") or []):
             out[k] = "created"
     for k in ov.get("prs_hidden") or []:
         out.pop(k, None)

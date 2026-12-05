@@ -21,7 +21,7 @@ import contextlib
 import hashlib
 import time
 
-from loom.core import board, categories, db, inbox, manager, radar, sessions
+from loom.core import board, categories, db, inbox, manager, prnote, radar, sessions
 from loom.core.mentions import mention_tokens, resolve_token, slugify
 
 MAX_SIBLINGS = 12
@@ -180,16 +180,18 @@ def prompt_context(chat_id: str, prompt: str, *, session_id: str | None = None) 
         with contextlib.suppress(Exception):
             sessions.bind_session(chat_id, session_id)
     answer = _answer_note(chat_id, prompt)  # for EVERY chat (categorised or not): the user answering a `loom notify`
+    prs = prnote.note(chat_id, session_id)  # for EVERY chat: a change in the GitHub status of its own PRs (cache only — never waits on gh; D40)
     state = categories.get_state()
     cat = categories.category_of(chat_id, state)
     tokens = mention_tokens(prompt)
     if not cat and not tokens:
-        return f"<loom-context>\n{answer}\n</loom-context>" if answer else ""  # the common case: free
+        solo = [x for x in (answer, prs) if x]
+        return "<loom-context>\n" + "\n\n".join(solo) + "\n</loom-context>" if solo else ""  # the common case: free
 
     chats = loom_chats(state, include_archived=bool(tokens))
     me_row = next((c for c in chats if c["id"] == chat_id), None)
     me_name = title_of(me_row) if me_row else chat_label(chat_id)
-    parts: list[str] = [answer] if answer else []
+    parts: list[str] = [x for x in (answer, prs) if x]
 
     board_on = bool(cat) and board.is_enabled(cat["id"])
     if cat:

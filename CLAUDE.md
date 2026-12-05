@@ -135,6 +135,8 @@ Full code map + data flow + the WS protocol: **`docs/ARCHITECTURE.md`**.
   conversation, relaunched at the current width — inline text is hard-wrapped at print time, so only a relaunch re-wraps it). It asks first if the agent is mid-turn or you have unsent text.
 - **PR scout** (D29) — while you're on a chat, a per-minute scan links PRs the transcript scraper missed (branch→PR
   via `gh`, plus a gated Haiku read of the conversation).
+- **PR status → agents** (D40) — loom already syncs each chat's PRs from GitHub (the dashboard chips), so agents are told: the harness note says not to run `gh pr view|checks|status` for state,
+  `loom pr status [ref…]` answers instantly from loom's cache (also a line in `loom whoami`), and a *change* (checks fail/pass, review lands, conflict, merge) is attached to the agent's next message — once, from the cache only (a hook never waits on `gh`).
 - **PR → author agent** (D27) — `loom chats pr <url|#N>` finds the loom chat that wrote a PR (created / pinned /
   head-branch evidence); `loom chats ask <id> "…"` asks it and prints the reply (read its `brief`/`show` first —
   asking interrupts it); messages an agent sends another chat are tagged as from an agent, not the user.
