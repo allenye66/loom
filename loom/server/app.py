@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 
 from loom import __version__
 from loom.core.config import LOOM_API_HOST
-from loom.core import manager, monitor, perf, radar, registry, sessindex, sessions, terminals
+from loom.core import manager, monitor, perf, radar, registry, sessindex, sessions, setuprun, terminals
 from loom.server.api import router
 from loom.server.guard import CORS_ORIGIN_REGEX, LoopbackOnlyMiddleware
 from loom.server.board_api import router as board_router
@@ -60,6 +60,8 @@ async def _lifespan(_app: FastAPI):
     # now (off the request path; a stat per task, a transcript scan only for the rare mismatch).
     asyncio.get_running_loop().run_in_executor(None, sessions.repair_all)
     lag = asyncio.create_task(perf.loop_lag_monitor()) if perf.enabled() else None
+    with contextlib.suppress(Exception):
+        setuprun.recover()  # a setup the previous loom was running when it died becomes `interrupted` (re-runnable), never "installing…" forever
     sessindex.start()  # background session index (D33): facts now, Haiku summaries as sessions go quiet
     try:
         yield

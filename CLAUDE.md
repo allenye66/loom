@@ -136,6 +136,9 @@ Full code map + data flow + the WS protocol: **`docs/ARCHITECTURE.md`**.
   conversation, relaunched at the current width — inline text is hard-wrapped at print time, so only a relaunch re-wraps it). It asks first if the agent is mid-turn or you have unsent text.
 - **PR scout** (D29) — while you're on a chat, a per-minute scan links PRs the transcript scraper missed (branch→PR
   via `gh`, plus a gated Haiku read of the conversation).
+- **Setup doesn't block chat creation** (D42) — a repo's `.loom.yaml` `setup:` (yarn install, uv sync, …) runs in the background with a timeout and a log (`logs/<task>-setup.log`); creating a chat waits ≤ 10 s for it (a fast setup is done by then — unchanged), a slower one lets the chat open with an
+  "installing deps…" strip/chip (log, re-run, dismiss on failure). The agent is told it's still installing; dev-stack start refuses (409) and test runs wait until it's done. `setup_blocking: true` waits for all of it; `setup_timeout` (default 45 min) bounds each command; `loom new` blocks and streams;
+  `loom setup [task]` re-runs it. A failed setup never makes the chat unopenable (it isn't `TaskState.error`).
 - **PR status → agents** (D40) — loom already syncs each chat's PRs from GitHub (the dashboard chips), so agents are told: the harness note says not to run `gh pr view|checks|status` for state,
   `loom pr status [ref…]` answers instantly from loom's cache (also a line in `loom whoami`), and a *change* (checks fail/pass, review lands, conflict, merge) is attached to the agent's next message — once, from the cache only (a hook never waits on `gh`).
 - **PR → author agent** (D27) — `loom chats pr <url|#N>` finds the loom chat that wrote a PR (created / pinned /

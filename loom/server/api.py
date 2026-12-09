@@ -47,6 +47,7 @@ from loom.core import (
     registry,
     repos,
     sessions,
+    setuprun,
     terminals,
 )
 from loom.core.config import LOGS_DIR, LOOM_HOME, load_repo_config
@@ -160,6 +161,8 @@ def _view(task) -> dict:
     d = task.model_dump()
     d["git"] = git
     d["test"] = _test_runs.get(task.id)
+    with contextlib.suppress(Exception):
+        d["setup"] = setuprun.status(task.id)  # None when the repo has no `setup:`
     ov = sessions.get_overlay(task.chat_id) if task.chat_id else {}
     # The task chat's locked surface ("chat"/"terminal"/None) — drives the open picker.
     d["chat_mode"] = ov.get("mode")
@@ -262,7 +265,32 @@ def start_task(task_id: str, only: str | None = None) -> dict:
     those (e.g. `?only=frontend` to bring a down port back up without touching the other)."""
     _, cfg = _cfg_for(task_id)
     svcs = {s for s in only.split(",") if s} if only else None
-    return _view(manager.start_task(cfg, task_id, only=svcs))
+    try:
+        return _view(manager.start_task(cfg, task_id, only=svcs))
+    except setuprun.SetupRunning as e:
+        raise HTTPException(409, str(e)) from e  # clear, with the log path — not a confusing crash-loop against half-installed deps
+
+
+@router.get("/tasks/{task_id}/setup")
+def get_setup(task_id: str) -> dict:
+    """The worktree's `setup:` status (null when its repo has none) — what `loom setup --status` prints."""
+    if not registry.get_task(task_id):
+        raise HTTPException(404, f"unknown task '{task_id}'")
+    st = setuprun.status(task_id)
+    return {"setup": st, "text": setuprun.describe(st) if st else None}
+
+
+@router.post("/tasks/{task_id}/setup")
+def rerun_setup(task_id: str) -> dict:
+    """Run the worktree's `setup:` again (after a failure, a timeout, or a loom restart that interrupted it). Returns at once (≤ the grace window)."""
+    _, cfg = _cfg_for(task_id)
+    try:
+        st = manager.rerun_setup(cfg, task_id)
+    except setuprun.SetupRunning as e:
+        raise HTTPException(409, str(e)) from e
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"setup": st, "text": setuprun.describe(st) if st else None}
 
 
 @router.post("/tasks/{task_id}/stop")
@@ -285,15 +313,28 @@ def run_tests(task_id: str, body: TestIn) -> dict:
     serialize = cfg.test.isolation == "serialize"
 
     def go() -> None:
-        ctx = serialize_lock() if serialize else contextlib.nullcontext()
-        with ctx, open(log_path, "wb") as logf:
-            p = subprocess.Popen(
-                command, shell=True, cwd=cwd, env={**os.environ, **env},
-                stdout=logf, stderr=subprocess.STDOUT, start_new_session=True,
-            )
-            rec["pid"] = p.pid
-            rec["exit_code"] = p.wait()
-            rec["running"] = False
+        with open(log_path, "wb") as logf:
+            # Tests against a half-installed tree fail with confusing "module not found"s: wait for setup first (before taking the serialize lock,
+            # so one worktree's install never blocks every other worktree's tests).
+            if setuprun.is_running(task_id):
+                rec["waiting_for_setup"] = True
+                logf.write(f"[loom] dependencies are still being set up ({setuprun.describe(setuprun.status(task_id) or {})}); waiting for that before running the tests — log: {setuprun.log_path(task_id)}\n".encode())
+                logf.flush()
+                setuprun.wait_done(task_id, cfg.setup_timeout)
+                rec["waiting_for_setup"] = False
+            st = setuprun.status(task_id)
+            if st and st.get("status") in ("failed", "timeout", "interrupted"):
+                logf.write(f"[loom] note: setup {setuprun.describe(st)} — failures below may be because of that; see {setuprun.log_path(task_id)}\n".encode())
+                logf.flush()
+            ctx = serialize_lock() if serialize else contextlib.nullcontext()
+            with ctx:
+                p = subprocess.Popen(
+                    command, shell=True, cwd=cwd, env={**os.environ, **env},
+                    stdout=logf, stderr=subprocess.STDOUT, start_new_session=True,
+                )
+                rec["pid"] = p.pid
+                rec["exit_code"] = p.wait()
+                rec["running"] = False
 
     threading.Thread(target=go, daemon=True).start()
     return {"started": True, "log_path": log_path}

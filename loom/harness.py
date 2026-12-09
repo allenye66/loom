@@ -910,6 +910,49 @@ def pr_status_cmd(
         print(p["text"] + (f"   {p['url']}" if p.get("url") else ""))
 
 
+def setup_cmd(
+    task: str = typer.Argument(None, help="task id / branch (default: this chat's worktree)"),
+    status_only: bool = typer.Option(False, "--status", "-s", help="just show the setup status"),
+    no_wait: bool = typer.Option(False, "--no-wait", help="start it and return (don't follow it to the end)"),
+) -> None:
+    """Run the worktree's `.loom.yaml` `setup:` again (after it failed, timed out, or loom restarted mid-install) and follow it to the end — or just
+    show its status. loom runs setup in the background when a chat is created; a chat is told while it's still running."""
+    tasks = _api("GET", "/tasks")["tasks"]
+    sid = _self_id()
+    mine = [t for t in tasks if (task and task in (t["id"], t.get("branch"))) or (not task and sid and t.get("chat_id") == sid)]
+    if not mine:
+        _die(f"no such task: {task}" if task else "pass a task id/branch (this shell isn't a loom task chat)")
+    tid = mine[0]["id"]
+    if status_only:
+        print(_api("GET", f"/tasks/{tid}/setup")["text"] or "no `setup:` configured for this repo")
+        return
+    r = _api("POST", f"/tasks/{tid}/setup")
+    st = r.get("setup") or {}
+    if no_wait or not st:
+        print(r.get("text") or "no `setup:` configured for this repo")
+        return
+    log, pos = st.get("log_path"), 0
+    while True:  # follow the log to the end
+        if log and os.path.exists(log):
+            size = os.path.getsize(log)
+            if size < pos:
+                pos = 0
+            if size > pos:
+                with open(log, "rb") as f:
+                    f.seek(pos)
+                    chunk = f.read()
+                sys.stdout.write(chunk.decode("utf-8", "replace"))
+                sys.stdout.flush()
+                pos += len(chunk)
+        cur = _api("GET", f"/tasks/{tid}/setup")
+        if not cur.get("setup") or cur["setup"]["status"] != "running":
+            break
+        time.sleep(1)
+    print(f"\nsetup {cur['text']}")
+    if cur["setup"]["status"] != "done":
+        raise typer.Exit(1)
+
+
 @artifact_app.command("add")
 def artifact_add(
     ref: str = typer.Argument(..., help="a file path (relative = your worktree) or a URL"),

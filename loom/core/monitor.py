@@ -35,7 +35,7 @@ import os
 import time
 from datetime import datetime
 
-from loom.core import manager, process, registry, terminals
+from loom.core import manager, process, registry, setuprun, terminals
 from loom.core import sessions as sessions_mod
 from loom.core.config import load_repo_config
 
@@ -115,6 +115,8 @@ def _sweep() -> None:
         seen.add(task.id)
         if task.state.value in _SKIP_STATES:
             continue
+        if setuprun.is_running(task.id):
+            continue  # deps still installing: its services aren't "down", they just can't start yet — and a refused start mustn't burn restart attempts
         try:
             cfg = load_repo_config(task.repo_root)
         except Exception:  # noqa: BLE001 — missing/garbled .loom.yaml → skip this task

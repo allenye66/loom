@@ -111,8 +111,13 @@ def tail(
     if len(lines) > max_lines:
         lines = lines[-max_lines:]
         truncated = True
+    body = "\n".join(lines)
+    if lines and text.endswith("\n"):
+        # The follow offset is the file size, so the next chunk starts on a fresh line — keep that line break in the snapshot, or the first live
+        # chunk gets glued onto the snapshot's last line ("starting-installboom-after-delay").
+        body += "\n"
     return {
-        "log": "\n".join(lines),
+        "log": body,
         "offset": size,  # next read starts here for follow
         "truncated": truncated,
         **meta,

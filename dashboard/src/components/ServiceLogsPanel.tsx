@@ -201,10 +201,12 @@ export function ServiceLogsPanel({ task, kind, onKindChange, onClose }: Props) {
 
   const kindTabs = useMemo(() => preferredKinds(task, kinds), [task, kinds]);
 
-  // Ensure selected kind is in the tab list.
+  // Ensure selected kind is in the tab list — but only once the real list has loaded: until then the tabs are just the defaults, and a
+  // kind opened on purpose (the header's "installing deps… · log" asks for `setup`) would be reset to `backend` before it could show up.
   useEffect(() => {
+    if (kinds === undefined) return;
     if (kindTabs.length && !kindTabs.includes(kind)) onKindChange(kindTabs[0]);
-  }, [kindTabs, kind, onKindChange]);
+  }, [kinds, kindTabs, kind, onKindChange]);
 
   // --- SSE live follow ---
   useEffect(() => {

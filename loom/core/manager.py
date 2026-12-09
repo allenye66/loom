@@ -11,7 +11,7 @@ from pathlib import Path
 
 from loom.core import agents
 from loom.core import ports as ports_mod
-from loom.core import process, registry
+from loom.core import process, registry, setuprun
 from loom.core import sessions as sessions_mod
 from loom.core import worktree as wt
 from loom.core.config import DEFAULT_WORKTREE_BASE, LOGS_DIR, LOOM_HOME, RepoConfig, ensure_dirs
@@ -44,7 +44,11 @@ def create_task(
     base_branch: str | None = None,
     note: str | None = None,
     agent: str | None = None,
+    block_setup: bool | None = None,
 ) -> Task:
+    """Make the worktree and register the task. `setup:` runs in the background (core/setuprun.py): this waits ~10 s for it, so a fast setup is done
+    by the time we return and a slow one no longer holds the chat hostage. `block_setup`: True = wait for all of it (the CLI, which has no server to
+    carry on in), False = never wait, None = what the repo's `setup_blocking` says."""
     branch = (branch or "").strip()
     # Reject anything git can't use as a branch (spaces are the usual culprit) *before*
     # persisting, so a typo never leaves a broken task pointing at a worktree that the
@@ -81,18 +85,41 @@ def create_task(
     sessions_mod.set_overlay(chat_id, {"agent": locked_agent, "mode": "terminal"})
     try:
         wt.add_worktree(cfg.root, branch, wt_path, base)
-        _run_setup(cfg, task)
-        task.state, task.note = TaskState.ready, None
+        task.state, task.note = TaskState.ready, None  # the worktree exists: the chat can open now, whatever setup is still doing
     except Exception as e:  # noqa: BLE001 — surface to the user via task.note
         task.state, task.note = TaskState.error, str(e)
         task.ports = None  # a worktree that never came up must not keep holding a port offset
-    return registry.upsert(task)
+    task = registry.upsert(task)
+    if task.state == TaskState.ready:
+        _start_setup(cfg, task, block_setup)
+    return registry.get_task(task.id) or task
 
 
-def _run_setup(cfg: RepoConfig, task: Task) -> None:
+def _setup_commands(cfg: RepoConfig, task: Task) -> list[str]:
     ctx = _ctx(cfg, task)
-    for cmd in cfg.setup:
-        subprocess.run(_render(cmd, ctx), shell=True, cwd=task.worktree_path, capture_output=True, text=True)
+    return [_render(c, ctx) for c in cfg.setup]
+
+
+def _start_setup(cfg: RepoConfig, task: Task, block: bool | None = None) -> dict | None:
+    """Kick off `setup:` for a task (see core/setuprun.py). Never raises: a setup that can't even start is a recorded failure, not a lost worktree."""
+    cmds = _setup_commands(cfg, task)
+    if not cmds:
+        return None
+    blocking = cfg.setup_blocking if block is None else block
+    return setuprun.start(
+        task.id, task.worktree_path, cmds, timeout_s=cfg.setup_timeout, wait=None if blocking else setuprun.GRACE_S,
+    )
+
+
+def rerun_setup(cfg: RepoConfig, task_id: str, *, block: bool = False) -> dict | None:
+    """Run a task's `setup:` again (after a failure, a timeout, or a loom restart that interrupted it). Raises ValueError if the repo has none,
+    setuprun.SetupRunning if it is running now."""
+    task = registry.get_task(task_id)
+    if not task:
+        raise ValueError(f"unknown task '{task_id}'")
+    if not cfg.setup:
+        raise ValueError(f"{cfg.name} has no `setup:` in its .loom.yaml")
+    return _start_setup(cfg, task, block)
 
 
 def task_for_chat(chat_id: str) -> Task | None:
@@ -145,6 +172,7 @@ def remove_task(task_id: str, force: bool = False) -> None:
     task = registry.get_task(task_id)
     if not task:
         return
+    setuprun.forget(task_id)  # a running install must not keep writing into a worktree we're deleting
     stop_task(task_id)
     _remove_files(task, force)
     registry.delete(task_id)
@@ -174,6 +202,7 @@ def detach_task(task_id: str) -> Task | None:
     task = registry.get_task(task_id)
     if not task:
         return None
+    setuprun.forget(task_id)  # (stops a running setup first)
     _removing.add(task_id)  # until finish_removal: the branch can't be re-created on top of it
     registry.delete(task_id)
     return task
@@ -194,6 +223,7 @@ def start_task(cfg: RepoConfig, task_id: str, only: set[str] | None = None) -> T
     task = registry.get_task(task_id)
     if not task:
         raise ValueError(f"unknown task '{task_id}'")
+    setuprun.require_ready(task_id)  # never run servers against a half-installed tree (raises SetupRunning with the log path)
     ensure_dirs()
     # An archived task had its offset released (see `release_ports`); starting a stack needs one
     # back, or `{offset}`/`{backend_port}` render literally and the commands break.

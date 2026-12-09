@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import subprocess
+import threading
 import webbrowser
 
 import typer
@@ -14,7 +15,8 @@ from rich.table import Table
 from loom import harness
 from loom.core import claude_session
 from loom.core import doctor as doctor_mod
-from loom.core import manager, registry
+from loom.core import manager, registry, setuprun
+from loom.core import worktree as wt
 from loom.core.config import LOOM_API_HOST, LOOM_API_PORT, load_repo_config
 from loom.core.tests import build_test_run, serialize_lock
 
@@ -34,6 +36,7 @@ app.command("find")(harness.find_pr)  # same thing — it finds sessions as well
 app.add_typer(harness.index_app, name="index")
 app.add_typer(harness.artifact_app, name="artifact")
 app.add_typer(harness.pr_app, name="pr")
+app.command("setup")(harness.setup_cmd)
 
 
 @app.command()
@@ -101,6 +104,23 @@ def repo_unhide(name: str) -> None:
     console.print(f"showing [bold]{name}[/] again")
 
 
+def _echo_new(path: str, pos: int) -> int:
+    """Print what was appended to a log since byte `pos` (dim); returns the new position. A shrunk file = a fresh run began: start over."""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return pos
+    if size < pos:
+        pos = 0
+    if size > pos:
+        with open(path, "rb") as f:
+            f.seek(pos)
+            data = f.read()
+        console.print(data.decode("utf-8", "replace"), end="", style="dim", markup=False, highlight=False)
+        pos += len(data)
+    return pos
+
+
 @app.command()
 def new(
     branch: str,
@@ -108,12 +128,33 @@ def new(
     base: str | None = typer.Option(None, "--base", help="base branch (default: .loom.yaml, else git's default branch)"),
     agent: str = typer.Option("claude", "--agent", "-a", help="agent CLI for the task chat: claude | grok | codex"),
 ) -> None:
-    """Create a worktree + isolated env for a branch."""
+    """Create a worktree + isolated env for a branch. Blocks until the repo's `setup:` is done (there's no server here to carry on in), printing its output."""
     cfg = load_repo_config(repo)
-    task = manager.create_task(cfg, branch, base, agent=agent)
+    log = setuprun.log_path(wt.slugify(branch.strip()))
+    pos = os.path.getsize(log) if os.path.exists(log) else 0
+    box: dict = {}
+
+    def work() -> None:
+        try:
+            box["task"] = manager.create_task(cfg, branch, base, agent=agent, block_setup=True)
+        except BaseException as e:  # noqa: BLE001 — re-raised below, on the main thread
+            box["err"] = e
+
+    th = threading.Thread(target=work, daemon=True)
+    th.start()
+    while th.is_alive():  # stream the setup log while it runs
+        pos = _echo_new(log, pos)
+        th.join(0.3)
+    _echo_new(log, pos)
+    if "err" in box:
+        raise box["err"]
+    task = box["task"]
     if task.state.value == "error":
         console.print(f"[red]error:[/] {task.note}")
         raise typer.Exit(1)
+    st = setuprun.status(task.id)
+    if st and st["status"] != "done":
+        console.print(f"[yellow]warning:[/] setup {setuprun.describe(st)} — log: {st.get('log_path')}   (`loom setup {task.id}` re-runs it)")
     console.print(f"[green]created[/] [bold]{task.id}[/] @ {task.worktree_path}")
     if task.ports:
         console.print(f"  backend :{task.ports.backend}   frontend :{task.ports.frontend}")

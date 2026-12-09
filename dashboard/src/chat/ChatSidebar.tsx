@@ -39,6 +39,7 @@ import {
 } from '../api';
 import { AgentIcon } from '../components/AgentIcon';
 import { Spinner } from '../components/Spinner';
+import { setupBad, setupBusy } from './SetupStrip';
 import { toast, toastAction } from '../ui/toast';
 import { EyeIcon, EyeOffIcon, PencilIcon } from '../ui/icons';
 
@@ -485,6 +486,18 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
   // cwd inside a current worktree.
   const { data: tasks } = useTasks();
   const worktreeSet = new Set((tasks ?? []).map((t) => t.worktree_path));
+  const taskByCwd = new Map((tasks ?? []).map((t) => [t.worktree_path, t] as const));
+  // A worktree's `setup:` that was running while you watched and ended badly gets a notice (the row chip stays until you re-run or dismiss it).
+  const prevSetup = useRef<Map<string, string>>(new Map());
+  useEffect(() => {
+    for (const t of tasks ?? []) {
+      const s = t.setup?.status;
+      if (!s) continue;
+      if (prevSetup.current.get(t.id) === 'running' && (s === 'failed' || s === 'timeout' || s === 'interrupted'))
+        setNotice(`Setup ${s === 'timeout' ? 'timed out' : s} for ${t.branch}${t.setup?.message ? `: ${t.setup.message}` : ''} — open the chat to read the log or re-run it.`);
+      prevSetup.current.set(t.id, s);
+    }
+  }, [tasks]);
 
   const { data: chatList } = useQuery({
     queryKey: ['chats', { scope: 'all', tab, q }],
@@ -833,6 +846,18 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
     const timers = pending.filter((p) => p.chatId).map((p) => window.setTimeout(() => dropPending(p.id), 45000));
     return () => timers.forEach((t) => window.clearTimeout(t));
   }, [pending.map((p) => `${p.id}:${p.chatId ?? ''}`).join()]);
+  // A placeholder whose create request never answers must not sit there forever: after 10 min drop it and say why (the chat still appears if the request does finish).
+  useEffect(() => {
+    const timers = pending
+      .filter((p) => !p.chatId)
+      .map((p) =>
+        window.setTimeout(() => {
+          dropPending(p.id);
+          setNotice(`Still waiting on the server to create ${p.branch} after 10 minutes — if this repo sets setup_blocking in .loom.yaml it waits for the whole setup. The chat will appear if it finishes.`);
+        }, 10 * 60_000),
+      );
+    return () => timers.forEach((t) => window.clearTimeout(t));
+  }, [pending.map((p) => `${p.id}:${p.chatId ?? ''}`).join()]);
 
   // One chat row. `catId` is the group it's rendered in (undefined in the ungrouped list):
   // dropping another chat on it reorders AND files the dragged chat into this row's group.
@@ -841,6 +866,7 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
     const working = t != null && t.idle_sec < WORKING_WITHIN_S; // recent output → agent is working
     const needs = t != null && t.needs && !working && r.id !== activeSid; // hook flagged a wait, quiet, not the chat you're viewing
     const draft = !!t?.draft && r.id !== activeSid; // unsent text left in this chat's input box (you're not in it now)
+    const tk = r.cwd ? taskByCwd.get(r.cwd) : undefined; // its worktree's task — for the setup chip
     return (
       <div
         key={r.id}
@@ -937,6 +963,16 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
         {r.agent && (
           <span title={`${r.agent} session`} className="text-muted shrink-0 opacity-80 inline-flex items-center">
             <AgentIcon agent={r.agent} />
+          </span>
+        )}
+        {setupBusy(tk) && (
+          <span title={`installing deps — ${tk?.setup?.command ?? 'setup'}. The chat is usable meanwhile; the agent has been told.`} className="text-[9px] mono text-accent shrink-0 animate-pulse">
+            installing…
+          </span>
+        )}
+        {setupBad(tk) && (
+          <span title={`setup ${tk?.setup?.status}: ${tk?.setup?.message ?? ''} — open the chat to read the log or re-run it`} className="text-[9px] mono text-warn shrink-0">
+            setup {tk?.setup?.status === 'timeout' ? 'timed out' : tk?.setup?.status}
           </span>
         )}
         {working && <span title="agent is working (recent output)" className="text-[9px] mono text-accent shrink-0 animate-pulse">working</span>}
@@ -1255,7 +1291,7 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
       {pendingHere.map((p) => (
         <div
           key={`pending-${p.id}`}
-          title={p.chatId ? `starting ${p.agent} in ${p.branch}…` : `creating the worktree for ${p.branch}…`}
+          title={p.chatId ? `starting ${p.agent} in ${p.branch}…` : `making the worktree for ${p.branch} (and giving its setup a few seconds — a slower setup carries on in the background)…`}
           className={`px-3 py-2 flex items-center gap-2 border-l-2 ${
             viewingPending?.id === p.id ? 'bg-surface-2 border-accent' : 'border-transparent'
           }`}

@@ -11,6 +11,19 @@ export type ServiceProc = { name: string; pid?: number | null; port?: number | n
 export type Git = { branch?: string; dirty?: boolean; ahead?: number; behind?: number };
 export type TestRun = { running: boolean; exit_code: number | null; command?: string } | null;
 export type AgentId = 'claude' | 'grok' | 'codex';
+/** A worktree's `.loom.yaml` `setup:` run (core/setuprun.py). `running` while it installs; the chat is usable meanwhile. */
+export type SetupStatus = {
+  status: 'running' | 'done' | 'failed' | 'timeout' | 'interrupted';
+  started_at: number; // epoch seconds
+  finished_at?: number | null;
+  step: number; // 1-based step running / last run
+  total: number;
+  command?: string | null; // the step running (or last run)
+  message?: string | null; // why it failed / timed out / was interrupted
+  exit_code?: number | null;
+  log_path?: string | null;
+  elapsed_s?: number;
+};
 
 export type Task = {
   id: string;
@@ -29,6 +42,7 @@ export type Task = {
   chat_id?: string | null;
   chat_mode?: 'chat' | 'terminal' | null; // locked surface for this task's chat (null = unchosen)
   chat_agent?: AgentId | null; // locked CLI for this task's chat
+  setup?: SetupStatus | null; // null/absent when the repo has no `setup:`
 };
 export type Repo = { name: string; root: string; base_branch: string; hidden?: boolean };
 export type Check = { name: string; ok: boolean; hint: string };
@@ -144,6 +158,8 @@ export function useTaskActions() {
       onSuccess: invTasks,
     }),
     stop: useMutation({ mutationFn: (id: string) => jsend(`/tasks/${id}/stop`, 'POST'), onSuccess: invTasks }),
+    // Run the worktree's `setup:` again (after a failure / timeout / a loom restart that interrupted it).
+    rerunSetup: useMutation({ mutationFn: (id: string) => jsend(`/tasks/${id}/setup`, 'POST'), onSuccess: invTasks }),
     addRepo: useMutation({
       mutationFn: (root: string) => jsend<Repo>('/repos', 'POST', { root }),
       onSuccess: () => qc.invalidateQueries({ queryKey: ['repos'] }),

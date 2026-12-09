@@ -8,6 +8,7 @@ import { InlineRename, useRenameChat } from '../chat/InlineRename';
 import { PrBadges } from '../components/PrBadges';
 import { Spinner } from '../components/Spinner';
 import { ServiceLogsPanel, useLogsPanel } from '../components/ServiceLogsPanel';
+import { SetupStrip } from '../chat/SetupStrip';
 import { ArtifactsPanel } from '../artifacts/ArtifactsPanel';
 import { useChatArtifacts } from '../artifacts/artifactsApi';
 import { NotesPanel } from '../notes/NotesPanel';
@@ -1005,6 +1006,16 @@ export function TerminalView({
             <PrBadges sid={resume} prs={chatMeta.prs ?? []} repo={chatMeta.pr_repo} />
             <BoardChip chatId={resume} />
           </div>
+        )}
+
+        {task && (
+          <SetupStrip
+            task={task}
+            onOpenLog={() => {
+              logsPanel.setKind('setup');
+              logsPanel.setOpen(true);
+            }}
+          />
         )}
 
         {task && (

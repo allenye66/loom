@@ -60,6 +60,12 @@ class RepoConfig(BaseModel):
     base_branch: str = "main"
     worktree_base: str | None = None
     setup: list[str] = Field(default_factory=list)
+    # Per-command ceiling for `setup:` (seconds). A command past it is killed (its whole process group) and the setup is marked `timeout`. Installs
+    # can legitimately take 20+ min, so the default is generous — and a kill mid-install can strand a shared store/lock, so don't lower it casually.
+    setup_timeout: int = 2700
+    # false (default): `create_task` waits ~10 s for setup; a slow one carries on in the background while the chat opens (the agent is told).
+    # true: wait for all of it before the chat opens (for a setup whose output the code/agent needs at once: codegen, a generated .env, git hooks).
+    setup_blocking: bool = False
     # logical port name -> base port (e.g. {"backend": 8000, "frontend": 3000})
     ports: dict[str, int] = Field(default_factory=dict)
     services: list[ServiceConfig] = Field(default_factory=list)
