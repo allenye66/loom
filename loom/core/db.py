@@ -3,7 +3,8 @@
 Today: the per-category message boards (core/board.py), the per-chat "what have I already told
 this agent" markers (core/workspace.py), the agent lifecycle event ledger (core/events.py), the user's
 inbox of agent-pushed notifications (core/inbox.py), the PR scout's per-chat bookkeeping
-(core/prscout.py), the session index (core/sessindex.py) and the artifact registry (core/artifacts.py).
+(core/prscout.py), the session index (core/sessindex.py), the artifact registry (core/artifacts.py) and
+quotes copied from one chat to paste into another (core/quotes.py).
 loom's older state (chat overlay, categories,
 registry) stays in JSON files; they have a single writer (the server) and work fine, and moving
 them is a separate, riskier job than adding a new feature on a solid base.
@@ -124,6 +125,15 @@ CREATE TABLE IF NOT EXISTS ctx_state (
     ws_hash TEXT NOT NULL,
     updated REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS quotes (
+    id      TEXT PRIMARY KEY,
+    chat_id TEXT NOT NULL,            -- the loom chat the text was copied from
+    created REAL NOT NULL,
+    text    TEXT NOT NULL,            -- the selection as copied
+    alnum   TEXT NOT NULL,            -- its letters and digits, lowercased: what a message is matched on
+    ctx     TEXT NOT NULL DEFAULT '{}' -- where it sits in that chat (core/quotes.context_for), computed at copy time
+);
+CREATE INDEX IF NOT EXISTS quotes_created ON quotes (created);
 """
 
 _init_lock = threading.Lock()

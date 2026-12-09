@@ -11,6 +11,8 @@ new costs **zero tokens**, and nothing stale is baked into a system prompt. It r
    its context);
 3. **resolved @mentions** — `@some-chat` in the user's message → which chat that is and how to
    reach it. Only real chats resolve, so claude's own `@file` mentions pass through untouched.
+4. **pasted quotes** (any chat, D44) — text the user copied from another loom chat and pasted into
+   this message → which chat and turn it came from and what was around it (core/quotes.py).
 
 Chats outside any category get (1) and (2) never; they only get (3) if they use an `@`.
 """
@@ -21,7 +23,7 @@ import contextlib
 import hashlib
 import time
 
-from loom.core import board, categories, db, inbox, manager, prnote, radar, sessions, setupnote
+from loom.core import board, categories, db, inbox, manager, prnote, quotes, radar, sessions, setupnote
 from loom.core.mentions import mention_tokens, resolve_token, slugify
 
 MAX_SIBLINGS = 12
@@ -182,17 +184,18 @@ def prompt_context(chat_id: str, prompt: str, *, session_id: str | None = None) 
     answer = _answer_note(chat_id, prompt)  # for EVERY chat (categorised or not): the user answering a `loom notify`
     prs = prnote.note(chat_id, session_id)  # for EVERY chat: a change in the GitHub status of its own PRs (cache only — never waits on gh; D40)
     setup = setupnote.note(chat_id, session_id)  # for EVERY chat: its worktree's `setup:` is still installing / just finished / failed (D42)
+    quoted = _quotes_note(chat_id, prompt, session_id)  # for EVERY chat: text pasted from another loom chat (D44)
     state = categories.get_state()
     cat = categories.category_of(chat_id, state)
     tokens = mention_tokens(prompt)
     if not cat and not tokens:
-        solo = [x for x in (answer, setup, prs) if x]
+        solo = [x for x in (answer, setup, prs, quoted) if x]
         return "<loom-context>\n" + "\n\n".join(solo) + "\n</loom-context>" if solo else ""  # the common case: free
 
     chats = loom_chats(state, include_archived=bool(tokens))
     me_row = next((c for c in chats if c["id"] == chat_id), None)
     me_name = title_of(me_row) if me_row else chat_label(chat_id)
-    parts: list[str] = [x for x in (answer, setup, prs) if x]
+    parts: list[str] = [x for x in (answer, setup, prs, quoted) if x]
 
     board_on = bool(cat) and board.is_enabled(cat["id"])
     if cat:
@@ -224,6 +227,13 @@ def prompt_context(chat_id: str, prompt: str, *, session_id: str | None = None) 
     if not parts:
         return ""
     return "<loom-context>\n" + "\n\n".join(parts) + "\n</loom-context>"
+
+
+def _quotes_note(chat_id: str, prompt: str, session_id: str | None) -> str:
+    try:
+        return quotes.note(chat_id, prompt, session_id)
+    except Exception:  # noqa: BLE001 — never let the quotes table break a user's message
+        return ""
 
 
 def _answer_note(chat_id: str, prompt: str) -> str:

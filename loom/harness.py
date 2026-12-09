@@ -306,7 +306,9 @@ def chats_ls(
             print("(* = this chat)")
 
 
-def _render_item(it: dict, full: bool) -> list[str]:
+def _render_item(it: dict, full: bool, *, results: bool = False) -> list[str]:
+    """One transcript item as text. `results` adds each tool's output (clipped unless `full`) — for the
+    item a quote points at, which may be in that output."""
     n = 100_000 if full else 1500
     k = it.get("kind")
     if k == "user":
@@ -319,8 +321,16 @@ def _render_item(it: dict, full: bool) -> list[str]:
         out.append(f"agent: {it['text'].strip() if full else _clip(it['text'], n)}")
     for t in it.get("tools") or []:
         inp = t.get("input") or {}
-        arg = next((inp[k] for k in ("description", "command", "file_path", "pattern", "url", "query", "prompt") if inp.get(k)), "")
+        if isinstance(inp, dict):
+            arg = next((inp[k] for k in ("description", "command", "file_path", "pattern", "url", "query", "prompt") if inp.get(k)), "")
+        else:  # codex gives some tool inputs as a plain string
+            arg = inp
         out.append(f"  ↳ {t.get('name')}: {_clip(str(arg), 140)}" + (" [error]" if t.get("isError") else ""))
+        if results and t.get("result"):
+            res = str(t["result"])
+            out.append(f"    ⎿ {res if full else _clip(res, n)}")
+    if not out and (it.get("thinking") or "").strip():
+        out.append("(agent thinking" + (f": {_clip(it['thinking'], n)})" if results else " — not shown)"))
     return out
 
 
@@ -372,23 +382,41 @@ def _print_meta(w: _World, c: dict) -> None:
 def chats_show(
     ref: str = typer.Argument(..., help="chat id / prefix / name / branch / self"),
     tail: int = typer.Option(12, "--tail", "-n", help="how many transcript items to print (0 = none)"),
+    around: int = typer.Option(None, "--around", help="print the items around this transcript item # instead of the tail (a pasted quote names one)"),
+    context: int = typer.Option(6, "--context", "-C", help="with --around: how many items on each side"),
     full: bool = typer.Option(False, "--full", help="don't truncate long messages"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
-    """A chat's details + the tail of its conversation (you / agent / tool calls)."""
+    """A chat's details + the tail of its conversation (you / agent / tool calls), or the part around one item (--around)."""
     w = _World()
     c = w.resolve(ref)
-    items = _api("GET", f"/chats/{c['id']}/transcript")["items"] if tail else []
-    items = items[-tail:] if tail else []
+    all_items = _api("GET", f"/chats/{c['id']}/transcript")["items"] if (tail or around is not None) else []
+    if around is not None:
+        if not 0 <= around < len(all_items):
+            _die(f"no item #{around} — that chat's transcript has {len(all_items)} item(s) (#0–#{len(all_items) - 1})")
+        start = max(0, around - max(0, context))
+        items = all_items[start : around + max(0, context) + 1]
+    else:
+        start = max(0, len(all_items) - tail) if tail else 0
+        items = all_items[start:] if tail else []
     if as_json:
         for it in items:
             it.pop("images", None)
             it.pop("thinking", None)
         s = _settings(c["id"])
-        _out_json({**_row_json(w, c), "model": s.get("model"), "effort": s.get("effort"), "transcript_tail": items})
+        key = "transcript_around" if around is not None else "transcript_tail"
+        extra = {"first_item": start, "items_total": len(all_items)} if around is not None else {}
+        _out_json({**_row_json(w, c), "model": s.get("model"), "effort": s.get("effort"), key: items, **extra})
         return
     _print_meta(w, c)
-    if tail:
+    if around is not None:
+        print(f"\n--- items #{start}–#{start + len(items) - 1} of {len(all_items)} (▶ = #{around}) ---")
+        for i, it in enumerate(items, start):
+            for j, line in enumerate(_render_item(it, full, results=i == around) or ["(empty)"]):
+                print((f"{'▶' if i == around else ' '}#{i:<4} " if j == 0 else "       ") + line)
+        if start + len(items) < len(all_items):
+            print(f"(… {len(all_items) - start - len(items)} more after — `--around {min(len(all_items) - 1, around + 2 * context + 1)}` to keep reading)")
+    elif tail:
         print(f"\n--- last {len(items)} transcript item(s) ---" if items else "\n(no transcript yet)")
         for it in items:
             for line in _render_item(it, full):

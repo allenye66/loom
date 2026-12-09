@@ -29,6 +29,7 @@ import { JumpBar, SearchPanel, type JumpOutcome, type SearchState } from './Sear
 import { computeResults, isMine, locateInTerminal, targetFor, toolLine, type JumpTarget, type LocateResult, type Result } from './searchModel';
 import { buildQa, filterQa, questionResult, turnResult } from './qaModel';
 import { captureReadingPosition, restoreReadingPosition } from './readingPosition';
+import { matchPaste, pasteToast, promptsAfter, recordCopy, withReference } from './quotes';
 
 // Drawer open-states (notes, status), remembered across chat switches / reloads (the whole
 // terminal remounts per chat, so local state alone would reset them each time).
@@ -155,8 +156,17 @@ function jumpNoteText(r: JumpResult): string | null {
 
 /** Read-only, fully selectable view of the conversation (from the saved transcript) — the
  *  workaround for the fullscreen TUI, where you can't drag-select across scroll. Open it,
- *  select any part across as much history as you want, ⌘C, close. */
-function CopyTextPanel({ chatId, onClose }: { chatId: string; onClose: () => void }) {
+ *  select any part across as much history as you want, ⌘C, close. A copy here is recorded as a
+ *  quote (D44) with its exact transcript item, so pasting it into another chat tells that agent where it's from. */
+function CopyTextPanel({ chatId, title, onClose }: { chatId: string; title: string; onClose: () => void }) {
+  const onCopy = () => {
+    const sel = window.getSelection();
+    const text = sel?.toString() ?? '';
+    if (!sel || !sel.rangeCount || !text.trim()) return;
+    const start = sel.getRangeAt(0).startContainer; // where the selection begins, whichever way it was dragged
+    const el = (start instanceof Element ? start : start.parentElement)?.closest('[data-idx]');
+    recordCopy(chatId, title, text, { item: el ? Number(el.getAttribute('data-idx')) : null });
+  };
   const { data: items, isLoading } = useQuery({
     queryKey: ['transcript', chatId],
     queryFn: () => fetch(`/api/chats/${chatId}/transcript`).then((r) => r.json()).then((d) => (d.items ?? []) as any[]),
@@ -171,18 +181,18 @@ function CopyTextPanel({ chatId, onClose }: { chatId: string; onClose: () => voi
           close
         </button>
       </div>
-      <div className="flex-1 overflow-auto thin-scroll px-5 py-4 text-[13px] leading-relaxed select-text">
+      <div onCopy={onCopy} className="flex-1 overflow-auto thin-scroll px-5 py-4 text-[13px] leading-relaxed select-text">
         {isLoading && <div className="text-muted mono text-xs">loading…</div>}
         {!isLoading && (items?.length ?? 0) === 0 && (
           <div className="text-muted mono text-xs">no transcript yet — it fills in as turns complete.</div>
         )}
         {(items ?? []).map((it: any, i: number) =>
           it.kind === 'user' ? (
-            <div key={i} className="my-3 whitespace-pre-wrap text-accent">{'› ' + (it.text || '')}</div>
+            <div key={i} data-idx={i} className="my-3 whitespace-pre-wrap text-accent">{'› ' + (it.text || '')}</div>
           ) : it.kind === 'error' ? (
-            <div key={i} className="my-3 whitespace-pre-wrap text-bad">{it.text}</div>
+            <div key={i} data-idx={i} className="my-3 whitespace-pre-wrap text-bad">{it.text}</div>
           ) : (
-            <div key={i} className="my-3">
+            <div key={i} data-idx={i} className="my-3">
               {it.thinking && <div className="whitespace-pre-wrap text-muted/50 text-[12px] mb-1">{it.thinking}</div>}
               {(it.tools ?? []).map((t: any, j: number) => (
                 <div key={j} className="whitespace-pre-wrap text-muted text-[12px]">{toolLine(t)}</div>
@@ -220,6 +230,8 @@ export function TerminalView({
   onClose: () => void;
 }) {
   const holderRef = useRef<HTMLDivElement>(null);
+  const titleRef = useRef(title);
+  titleRef.current = title; // read by the copy handler (the terminal effect outlives a rename)
   const chatMuted = useChatMuted(resume);
   usePrScout(resume); // while you're on this chat: look for PRs the transcript scraper missed
   // `@@` chat-mention picker (MentionPicker): it sees every keystroke via mentionRef and types back via inputSendRef.
@@ -371,6 +383,9 @@ export function TerminalView({
       scrollback: 50000,
       theme: THEME,
       allowProposedApi: true, // registerDecoration — highlights the message a jump lands on
+      // A plain drag selects (claude's inline renderer doesn't take the mouse); where an agent does turn on mouse reporting (a fullscreen TUI),
+      // ⌥-drag still selects instead of sending the drag to the app.
+      macOptionClickForcesSelection: true,
       // Clickable links (OSC 8 hyperlinks — the PR / artifact URLs claude prints). xterm's default asks a blocking
       // confirm("Do you want to navigate to …? WARNING: This link could potentially be dangerous") on EVERY click, because a link's visible text
       // can differ from its target. Open http(s) links straight away in a new tab with no opener (the tab shows the real URL), and put the real target in
@@ -838,6 +853,32 @@ export function TerminalView({
     holderEl?.addEventListener('dragleave', onDragLeaveFiles, true);
     holderEl?.addEventListener('drop', onDropFiles, true);
 
+    // Quotes across chats (D44, term/quotes.ts). ⌘C (or the context menu's Copy) of a selection: xterm still puts exactly the selected text on
+    // the clipboard; we also tell loom where in this chat it came from. A paste that is text copied from ANOTHER chat: claude's prompt hook will
+    // tell the agent its source when you send, so the paste goes through untouched (and a toast says so); grok/codex have no such hook, so the
+    // paste gets a one-line reference appended. Capture phase: we see both before xterm's own handlers.
+    const onCopy = () => {
+      if (!resume || !term.hasSelection()) return;
+      const pos = term.getSelectionPosition();
+      const hint = liveBackend === 'pty' && pos ? promptsAfter(term, pos.start.y) : null;
+      recordCopy(resume, titleRef.current ?? '', term.getSelection(), { promptsAfter: hint });
+    };
+    const onPaste = (e: ClipboardEvent) => {
+      if (!resume) return;
+      const text = e.clipboardData?.getData('text/plain') ?? '';
+      const q = text ? matchPaste(resume, text) : null;
+      if (!q) return;
+      const hooked = sessionAgent === 'claude';
+      if (!hooked) {
+        e.preventDefault();
+        e.stopPropagation(); // xterm's own paste handler must not also send it
+        term.paste(withReference(q, text));
+      }
+      pasteToast(q, hooked);
+    };
+    holderEl?.addEventListener('copy', onCopy, true);
+    holderEl?.addEventListener('paste', onPaste, true);
+
     return () => {
       disposed = true;
       window.clearInterval(pingTimer);
@@ -852,6 +893,8 @@ export function TerminalView({
       holderEl?.removeEventListener('dragover', onDragOverFiles, true);
       holderEl?.removeEventListener('dragleave', onDragLeaveFiles, true);
       holderEl?.removeEventListener('drop', onDropFiles, true);
+      holderEl?.removeEventListener('copy', onCopy, true);
+      holderEl?.removeEventListener('paste', onPaste, true);
       ro.disconnect();
       onData.dispose();
       onResize.dispose();
@@ -1138,7 +1181,7 @@ export function TerminalView({
           />
         )}
 
-        {showText && resume && <CopyTextPanel chatId={resume} onClose={() => setShowText(false)} />}
+        {showText && resume && <CopyTextPanel chatId={resume} title={title ?? ''} onClose={() => setShowText(false)} />}
         {search.open && resume && (
           <SearchPanel
             state={search}

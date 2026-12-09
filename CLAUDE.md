@@ -136,6 +136,10 @@ Full code map + data flow + the WS protocol: **`docs/ARCHITECTURE.md`**.
   `my messages` and `↑ my msg` (⌘↑) now skip messages other agents sent. Built read-only from the transcript; queued mid-turn messages (which Claude records as `queued_command` attachments, not user turns) are now in it.
 - **`↻` redraw / restart** (D35) — the chat header's `↻` fixes a terminal that went wonky after a resize: *redraw* (instant, changes nothing) or *restart* the agent in place (same
   conversation, relaunched at the current width — inline text is hard-wrapped at print time, so only a relaunch re-wraps it). It asks first if the agent is mid-turn or you have unsent text.
+- **Quote one chat in another** (D44) — select text in a chat (drag; ⌥-drag if the agent captures the mouse) and ⌘C: the clipboard gets
+  just the text, and loom records where it came from. Paste it into another chat and send: claude's prompt hook attaches the source chat, the turn,
+  the question that opened it and the text around it (once per quote per session); grok/codex get a one-line reference in the paste.
+  `loom chats show <id> --around <item#>` reads more. Works from the copy-text panel too (exact position).
 - **PR scout** (D29) — while you're on a chat, a per-minute scan links PRs the transcript scraper missed (branch→PR
   via `gh`, plus a gated Haiku read of the conversation).
 - **Setup doesn't block chat creation** (D42) — a repo's `.loom.yaml` `setup:` (yarn install, uv sync, …) runs in the background with a timeout and a log (`logs/<task>-setup.log`); creating a chat waits ≤ 10 s for it (a fast setup is done by then — unchanged), a slower one lets the chat open with an
