@@ -90,7 +90,7 @@ is $LOOM_CHAT_ID. When the user asks you to look at or manage their loom chats, 
   loom whoami                                   this chat: project, category, branch, worktree
   loom chats ls [--category NAME | --uncategorized] [--tab archived|all] [--json]
   loom projects                                 the user's projects (repos) + chat counts
-  loom chats show <id> [--tail N]  ·  loom chats brief <id>     read a chat / its status brief
+  loom chats show <id> [--tail N | --around ITEM#]  ·  loom chats brief <id>     read a chat / its status brief
   loom chats archive|unarchive|close <id...>    archive also stops the agent; close only stops it
   loom chats categorize <id...> <category>  ·  loom chats rename <id> <name>
   loom chats spawn --branch <b> --prompt <text> [--category C] [--model M] [--effort E]
@@ -115,7 +115,8 @@ A category can have a shared message board — but only if the USER has enabled 
 handoffs for the others (`loom board post "…"` — tag a chat with `@chat-name` to notify it; `loom board read`; `loom board wait \
 [-n N]` blocks until N other posts arrive — up to 100 s per call, so loop for longer — which beats \
 polling). The category roster, unread posts and any `@chat-name` mention in the user's message are \
-attached to your messages automatically. \
+attached to your messages automatically — and so is the source of text the user pasted from another loom \
+chat (which chat and turn, what was around it; `loom chats show <id> --around <item#>` reads more). \
 When you need the USER's decision, approval or information to proceed and can't reasonably decide \
 it yourself, run `loom notify "<self-contained question: what you need, the options, your \
 recommendation>"`, then end your turn with that question — their reply arrives as your next message, \

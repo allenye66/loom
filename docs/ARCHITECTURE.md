@@ -59,6 +59,7 @@ loom manages two things: **worktree tasks** (isolated dev/test stacks) and
 | `core/setuprun.py` | **A worktree's `.loom.yaml` `setup:`, run safely and off the critical path** (D42): one thread per task runs the commands in order, each under `setup_timeout` (process-group kill), output teed to `logs/<task>-setup.log` (the log drawer's `setup` stream); `create_task` waits ≤ `GRACE_S` (10 s) or, with `setup_blocking: true`, for all of it. Status in `setup/<task>.json` (not the registry) with a heartbeat → a dead loom becomes `interrupted`, never "installing…" forever. `SetupRunning` / `wait_done` gate whatever needs a finished install (dev-stack start → 409, test runs wait, the supervisor skips). |
 | `core/setupnote.py` | **Setup → agents** (D42): `note` (called from `workspace.prompt_context` for every chat) tells an agent once that deps are still installing (with the log path, and "that is not a broken repo"), once when it finishes, and always when it failed; a setup that finished before the agent ever heard of it is never mentioned. |
 | `core/prnote.py` | **PR status → agents** (D40): `note` (called from `workspace.prompt_context` for *every* chat) attaches a changed GitHub status of the chat's own PRs to its next message — cache-only, never waits on `gh`; `live_statuses` behind `GET /api/prs/status` / `loom pr status`; `describe` renders one line. Reads `github.pr_status` (enriched with `review`, `failing`/`pending` check names, `checked_at`) via `github.peek` + `refresh_soon`. |
+| `core/quotes.py` · `server/quotes_api.py` · `term/quotes.ts` | **Quoting one chat in another** (D44): ⌘C of a selection in a chat's terminal (or its copy-text panel) → `POST /api/quotes` → `record` finds the passage in that chat's transcript (`locate`: the selection's rows as letters-and-digits, the item holding most of them; the `❯` count after the selection, or the copy panel's exact item, tells repeated text apart) and stores it in `loom.db` (`quotes`) with the context computed now (chat, turn, the prompt that opened it, an excerpt). `note` (called from `workspace.prompt_context` for *every* chat) recognises a pasted quote from another chat in the next message and attaches where it came from, once per quote per agent session. grok/codex (no prompt hook): `term/quotes.ts` appends a one-line reference to the paste. `loom chats show <id> --around N` reads around it. |
 | `core/radar.py` | **PR-conflict awareness** (D28, no UI): open PRs by a category's chats, `git merge-tree` per pair, cached ~40 s by the sweeper; `overlap_note` feeds each agent's context. |
 | `core/prbranches.py` · `term/ShellMenu.tsx` | **Open PR branches → local worktrees** (D37): `list_open` (the repo's open PRs via `gh`, each with the local worktree already on its branch) and `open_branch` (reuse that worktree, else fetch the branch and `git worktree add` next to loom's others); `GET /api/pr-branches`, `POST /api/pr-branches/open`; the header's `⧉ terminal` picker. |
 | `core/prscout.py` | **PR scout** (D29): per-chat scan — branch→PR via `gh`, then a gated Haiku read of the conversation; stored as `prs_scouted`. |
@@ -208,7 +209,8 @@ chats (`to`): if the target is running, `board_api._nudge` types a one-line head
 (never launches a stopped chat; ≤5 nudges per author→target per minute). Context reaches Claude
 chats through a `UserPromptSubmit` hook (`agents._claude_settings`): a tiny `curl` POSTs claude's
 hook JSON to `POST /api/chats/{id}/prompt-context`, and `workspace.prompt_context` answers with
-`<loom-context>` text (roster block, unread board posts — marked read, resolved `@mentions`) or an
+`<loom-context>` text (roster block, unread board posts — marked read, resolved `@mentions`, and — for
+every chat — a `loom notify` answer, a PR-status change (D40) and pasted quotes from other chats (D44)) or an
 empty body, which adds nothing. A chat with nothing new costs no tokens; nothing stale is baked
 into the system prompt. grok/codex have no such hook: they get the harness note and resolve
 `@name` themselves (`loom chats show @name`).
@@ -226,6 +228,7 @@ GET  /api/chats/{id}/settings                                                   
 GET /api/prs/chats?ref=  (PR → chat, D27) ;  POST /api/categories/{id}/archive|restore · DELETE /api/categories/{id} (purges the board) (D30) ;  POST /api/tasks {category?} ;  POST /api/chats/{id}/notify · GET /api/inbox · POST /api/inbox/{id}/reply|dismiss · /dismiss-all (D28) ;  POST /api/chats/{id}/pr-scout (D29) ;  POST /api/chats/{id}/event ;  GET /api/events[?since] · /api/events/stream (SSE) ;  GET /api/categories/{id}/pr-conflicts   (diagnostics, D28)
 GET /api/boards ;  GET/POST /api/boards/{category_id} ;  GET /api/boards/{id}/wait ;  POST /api/boards/{id}/seen   (D22, `server/board_api.py`)
 GET  /api/chats/{id}/workspace ;  POST /api/chats/{id}/prompt-context                  (category roster / the UserPromptSubmit hook, D22)
+POST /api/quotes {chat_id, text, prompts_after?, item?}                               (a passage copied from a chat, D44 — `server/quotes_api.py`)
 GET/POST /api/categories ;  PATCH/DELETE /api/categories/{id} ;  PUT /api/categories-{order,assign} ;  POST /api/categories-import
 GET  /api/chats-trash ;  POST /api/chats/reindex ;  GET /api/chats/{id}/{transcript,prs}
 GET  /api/chats/{id}/brief[?auto=1] ;  POST /api/chats/{id}/brief   (status brief; auto = regenerate if due)
@@ -234,7 +237,7 @@ WS   /api/ws/term      (terminal mode — raw PTY bytes; core/terminals.py)
 ```
 
 ## State files (`~/.loom/`, gitignored)
-`registry.json` (tasks) · `chats.json` (chat overlay) · `categories.json` (sidebar categories) · `loom.db` (SQLite: message boards, read cursors, per-chat context state; D22) ·
+`registry.json` (tasks) · `chats.json` (chat overlay) · `categories.json` (sidebar categories) · `loom.db` (SQLite: message boards, read cursors, per-chat context state, copied quotes; D22/D44) ·
 `sessions_index.json` (index cache) · `pr_created.json` (PR createdAt cache, D19) · `repos.json` · `usage.json` (statusLine usage) ·
 `needs/` (needs-you markers) · `briefs/` (status briefs + cost) · `trash/` (legacy: transcripts the old hard delete moved) ·
 `logs/` (`<task>-<service>.log`, `<task>-test.log`, `loomx-<chat>-pty.log`) ·
