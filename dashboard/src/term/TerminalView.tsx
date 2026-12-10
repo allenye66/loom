@@ -26,7 +26,8 @@ import { refreshCategories } from '../categories/categoriesStore';
 import { toast } from '../ui/toast';
 import { createMessageNav, type JumpResult } from './messageNav';
 import { JumpBar, SearchPanel, type JumpOutcome, type SearchState } from './SearchPanel';
-import { computeResults, isPrompt, locateInTerminal, targetFor, toolLine, type JumpTarget, type LocateResult } from './searchModel';
+import { computeResults, isMine, locateInTerminal, targetFor, toolLine, type JumpTarget, type LocateResult, type Result } from './searchModel';
+import { buildQa, filterQa, questionResult, turnResult } from './qaModel';
 import { captureReadingPosition, restoreReadingPosition } from './readingPosition';
 
 // Drawer open-states (notes, status), remembered across chat switches / reloads (the whole
@@ -291,14 +292,31 @@ export function TerminalView({
     enabled: !!resume && searching,
     refetchOnWindowFocus: false,
   });
-  const sResults = useMemo(() => computeResults(tItems, search.q, search.mode), [tItems, search.q, search.mode]);
-  const nPrompts = useMemo(() => (tItems ?? []).filter(isPrompt).length, [tItems]);
-  const locateResult = (i: number): JumpOutcome => {
-    const r = sResults[i];
+  // Q&A (D43): your messages each with its answer. `qaAll` is every turn; `qaTurns` the ones matching the box; in Q&A mode the results ARE those turns
+  // (each pointing at its answer), so the list's keyboard/jump handling and the floating ‹ older / newer › bar work on them unchanged.
+  const qaAll = useMemo(() => buildQa(tItems), [tItems]);
+  const qaTurns = useMemo(() => filterQa(qaAll, search.q), [qaAll, search.q]);
+  const sResults = useMemo(
+    () => (search.mode === 'qa' ? qaTurns.map((t) => turnResult(tItems ?? [], t)) : computeResults(tItems, search.q, search.mode)),
+    [tItems, search.q, search.mode, qaTurns],
+  );
+  const nPrompts = useMemo(() => (tItems ?? []).filter(isMine).length, [tItems]); // yours — not the ones other agents sent in
+  const locateFor = (r: Result | undefined): JumpOutcome => {
     const find = locateRef.current;
     if (!r || !find) return { ok: false, reason: 'the terminal isn’t ready yet' };
-    const out = find(targetFor(tItems ?? [], r, search.mode === 'mine' ? '' : search.q));
+    const out = find(targetFor(tItems ?? [], r, search.mode === 'all' ? search.q : ''));
     return out.ok ? { ok: true, approx: out.approx } : { ok: false, reason: out.reason };
+  };
+  const locateResult = (i: number): JumpOutcome => locateFor(sResults[i]);
+  // Q&A: scroll the terminal to the QUESTION of turn i (the row click goes to its answer). The bar then steps turn by turn.
+  const jumpToQuestion = (i: number): JumpOutcome => {
+    const t = qaTurns[i];
+    const out = locateFor(t && questionResult(t));
+    if (out.ok) {
+      setSearch((s) => ({ ...s, open: false, active: i }));
+      setJumpMsg(out.approx ? 'closest match' : null);
+    }
+    return out;
   };
   const jumpToResult = (i: number): JumpOutcome => {
     const out = locateResult(i);
@@ -961,10 +979,24 @@ export function TerminalView({
                 }}
                 title="search this chat — and jump the terminal to what you find. Switch to “my messages” to walk through everything you sent"
                 className={`text-[11px] mono border rounded px-2 py-0.5 shrink-0 ${
-                  search.open || search.active !== null ? 'border-accent-dim text-accent bg-accent/10' : 'border-edge text-muted hover:text-ink'
+                  (search.open || search.active !== null) && search.mode !== 'qa' ? 'border-accent-dim text-accent bg-accent/10' : 'border-edge text-muted hover:text-ink'
                 }`}
               >
                 search
+              </button>
+            )}
+            {resume && (
+              <button
+                onClick={() => {
+                  setShowText(false);
+                  setSearch((s) => (s.open && s.mode === 'qa' ? { ...s, open: false, active: null } : { ...s, open: true, mode: 'qa', active: null }));
+                }}
+                title="Q&A: each question you asked with the agent’s answer — read the answer here instead of scrolling past everything the agents said in between"
+                className={`text-[11px] mono border rounded px-2 py-0.5 shrink-0 ${
+                  (search.open || search.active !== null) && search.mode === 'qa' ? 'border-accent-dim text-accent bg-accent/10' : 'border-edge text-muted hover:text-ink'
+                }`}
+              >
+                Q&amp;A
               </button>
             )}
             <button
@@ -1042,7 +1074,13 @@ export function TerminalView({
             )}
             {!search.open && search.active !== null && sResults[search.active] && (
               <JumpBar
-                label={search.mode === 'mine' ? (search.q.trim() ? `your messages · “${search.q.trim()}”` : 'your messages') : `“${search.q.trim()}”`}
+                label={
+                  search.mode === 'qa'
+                    ? `Q&A · #${qaTurns[search.active]?.n ?? ''}${search.q.trim() ? ` · “${search.q.trim()}”` : ''}`
+                    : search.mode === 'mine'
+                      ? search.q.trim() ? `your messages · “${search.q.trim()}”` : 'your messages'
+                      : `“${search.q.trim()}”`
+                }
                 pos={search.active}
                 total={sResults.length}
                 note={jumpMsg}
@@ -1108,9 +1146,12 @@ export function TerminalView({
             results={sResults}
             nPrompts={nPrompts}
             nItems={tItems?.length ?? 0}
+            turns={qaTurns}
+            nTurns={qaAll.length}
             loading={tLoading}
             canJump={backend !== 'tmux'}
             onJump={jumpToResult}
+            onJumpQuestion={jumpToQuestion}
             onClose={() => setSearch((s) => ({ ...s, open: false, active: null }))}
           />
         )}

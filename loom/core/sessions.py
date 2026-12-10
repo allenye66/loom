@@ -1074,11 +1074,19 @@ def get_chat(sid: str) -> dict | None:
     return next((s for s in build_index() if s["id"] == sid), None)
 
 
+# What api._sender_tag puts at the top of a message one loom agent types into another's chat.
+PEER_PREFIX = "[message from another agent in loom"
+
+
 def get_transcript(sid: str) -> list[dict]:
     """Reconstruct a session's conversation as render-ready chat items.
 
-    user(string) -> user message; assistant -> text + thinking + tool_use blocks;
+    user(string) -> user message (`peer: true` when another loom agent sent it, not you); assistant -> text + thinking + tool_use blocks;
     user(tool_result) -> attaches result to the matching tool by tool_use_id.
+
+    A message typed while the agent is busy is QUEUED and later delivered mid-turn as a `queued_command` attachment — never as a user record — so
+    those become user items too (`queued: true`). Claude re-emits the same delivery several times (hence the dedupe on `delivery_id`), and
+    `task-notification` / `<system-tag>` deliveries are the harness talking, not anyone's message, so they're skipped.
 
     Claude's jsonl format is parsed inline below; codex rollouts go through
     _codex_transcript (grok sessions aren't reconstructed yet → []).
@@ -1091,6 +1099,7 @@ def get_transcript(sid: str) -> list[dict]:
         return []
     items: list[dict] = []
     tool_index: dict = {}
+    delivered: set[str] = set()
     with path.open(errors="replace") as f:
         for line in f:
             line = line.strip()
@@ -1101,11 +1110,22 @@ def get_transcript(sid: str) -> list[dict]:
             except json.JSONDecodeError:
                 continue
             t = rec.get("type")
-            if t == "user":
+            if t == "attachment":
+                att = rec.get("attachment") or {}
+                prompt = att.get("prompt")
+                if att.get("type") == "queued_command" and att.get("commandMode") == "prompt" and isinstance(prompt, str):
+                    key = att.get("delivery_id") or att.get("source_uuid") or f"{att.get('timestamp')}|{prompt[:80]}"
+                    if prompt.strip() and not prompt.lstrip().startswith("<") and key not in delivered:
+                        delivered.add(key)
+                        items.append({
+                            "kind": "user", "text": prompt, "queued": True, "peer": prompt.lstrip().startswith(PEER_PREFIX),
+                            "ts": att.get("timestamp") or rec.get("timestamp"),
+                        })
+            elif t == "user":
                 content = (rec.get("message") or {}).get("content")
                 if isinstance(content, str):
                     if content.strip():
-                        items.append({"kind": "user", "text": content, "ts": rec.get("timestamp")})
+                        items.append({"kind": "user", "text": content, "peer": content.lstrip().startswith(PEER_PREFIX), "ts": rec.get("timestamp")})
                 elif isinstance(content, list):
                     tool_results = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_result"]
                     if tool_results:
@@ -1132,7 +1152,7 @@ def get_transcript(sid: str) -> list[dict]:
                                 if src.get("type") == "base64" and src.get("data"):
                                     imgs.append({"media_type": src.get("media_type") or "image/png", "data": src["data"]})
                         if txt or imgs:
-                            item = {"kind": "user", "text": txt, "ts": rec.get("timestamp")}
+                            item = {"kind": "user", "text": txt, "peer": txt.lstrip().startswith(PEER_PREFIX), "ts": rec.get("timestamp")}
                             if imgs:
                                 item["images"] = imgs
                             items.append(item)

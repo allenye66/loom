@@ -1,4 +1,7 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Highlighted } from './Highlighted';
+import { QaCard } from './QaList';
+import type { QaTurn } from './qaModel';
 import { whenLabel, type Result, type SearchMode } from './searchModel';
 
 export interface SearchState {
@@ -8,27 +11,6 @@ export interface SearchState {
   active: number | null; // index into the results of the message the terminal was last jumped to (the floating bar shows while set)
 }
 export type JumpOutcome = { ok: true; approx?: boolean } | { ok: false; reason: string };
-
-/** Render `text` with every (case-insensitive) occurrence of `q` wrapped in a highlight. */
-function Highlighted({ text, q }: { text: string; q: string }) {
-  if (!q) return <>{text}</>;
-  const lower = text.toLowerCase();
-  const ql = q.toLowerCase();
-  const nodes: ReactNode[] = [];
-  let i = 0;
-  let key = 0;
-  for (let idx = lower.indexOf(ql); idx !== -1; idx = lower.indexOf(ql, i)) {
-    if (idx > i) nodes.push(text.slice(i, idx));
-    nodes.push(
-      <mark key={key++} className="bg-warn/30 text-ink rounded-[2px]">
-        {text.slice(idx, idx + q.length)}
-      </mark>,
-    );
-    i = idx + q.length;
-  }
-  if (i < text.length) nodes.push(text.slice(i));
-  return <>{nodes}</>;
-}
 
 const ROLE = (kind: string): [string, string] =>
   kind === 'user' ? ['you', 'text-accent'] : kind === 'error' ? ['error', 'text-bad'] : ['claude', 'text-muted'];
@@ -43,19 +25,25 @@ export function SearchPanel({
   results,
   nPrompts,
   nItems,
+  turns,
+  nTurns,
   loading,
   canJump,
   onJump,
+  onJumpQuestion,
   onClose,
 }: {
   state: SearchState;
   setState: (f: (s: SearchState) => SearchState) => void;
-  results: Result[];
+  results: Result[]; // in Q&A mode: one per turn, pointing at its answer
   nPrompts: number;
   nItems: number;
+  turns: QaTurn[]; // the Q&A turns matching the box (same order and length as `results` in Q&A mode)
+  nTurns: number;
   loading: boolean;
   canJump: boolean;
   onJump: (resultIndex: number) => JumpOutcome;
+  onJumpQuestion: (resultIndex: number) => JumpOutcome;
   onClose: () => void;
 }) {
   const query = state.q.trim();
@@ -74,11 +62,11 @@ export function SearchPanel({
     listRef.current?.querySelector<HTMLElement>(`[data-vi="${sel}"]`)?.scrollIntoView({ block: 'nearest' });
   }, [sel]);
 
-  const jump = (vi: number) => {
+  const jump = (vi: number, toQuestion = false) => {
     const ri = shown[vi];
     if (ri === undefined) return;
     setSel(vi);
-    const out = onJump(ri);
+    const out = (toQuestion ? onJumpQuestion : onJump)(ri);
     if (!out.ok) setFails((f) => ({ ...f, [ri]: out.reason }));
   };
   const chip = (on: boolean) =>
@@ -105,7 +93,7 @@ export function SearchPanel({
               jump(sel);
             }
           }}
-          placeholder={state.mode === 'mine' ? 'filter your messages… (empty = all of them)' : 'keywords…'}
+          placeholder={state.mode === 'mine' ? 'filter your messages… (empty = all of them)' : state.mode === 'qa' ? 'filter questions and answers… (empty = all of them)' : 'keywords…'}
           className="flex-1 min-w-[10rem] mono text-sm px-2.5 py-1 rounded bg-canvas border border-edge outline-none focus:border-accent"
         />
         <button onClick={() => setState((s) => ({ ...s, mode: 'all' }))} className={chip(state.mode === 'all')} title="search everything in the conversation">
@@ -118,15 +106,26 @@ export function SearchPanel({
         >
           my messages{nPrompts ? ` · ${nPrompts}` : ''}
         </button>
+        <button
+          onClick={() => setState((s) => ({ ...s, mode: 'qa' }))}
+          className={chip(state.mode === 'qa')}
+          title="each question you asked with the agent’s answer — readable here, without scrolling the terminal. Newest first"
+        >
+          Q&amp;A{nTurns ? ` · ${nTurns}` : ''}
+        </button>
         {loading && (
           <span className="inline-flex items-center gap-1.5 text-[11px] mono text-muted shrink-0">
             <span className="inline-block w-3 h-3 rounded-full border-2 border-edge border-t-accent animate-spin" />
             loading…
           </span>
         )}
-        {!loading && (query || state.mode === 'mine') && (
+        {!loading && (query || state.mode === 'mine' || state.mode === 'qa') && (
           <span className="text-[11px] mono text-muted shrink-0">
-            {state.mode === 'mine' ? `${results.length} of ${nPrompts}` : `${results.length} msg · ${totalMatches} match${totalMatches === 1 ? '' : 'es'}`}
+            {state.mode === 'mine'
+              ? `${results.length} of ${nPrompts}`
+              : state.mode === 'qa'
+                ? `${turns.length} of ${nTurns}`
+                : `${results.length} msg · ${totalMatches} match${totalMatches === 1 ? '' : 'es'}`}
           </span>
         )}
         <button onClick={onClose} className="text-xs px-2.5 py-1.5 rounded border border-edge text-muted hover:text-ink shrink-0">
@@ -149,15 +148,31 @@ export function SearchPanel({
           </div>
         )}
         {!loading && state.mode === 'mine' && nPrompts === 0 && <div className="text-muted mono text-xs px-2 py-2">You haven’t sent any messages in this chat yet.</div>}
-        {!loading && ((state.mode === 'all' && query) || (state.mode === 'mine' && nPrompts > 0)) && results.length === 0 && (
+        {!loading && state.mode === 'qa' && nTurns === 0 && <div className="text-muted mono text-xs px-2 py-2">You haven’t sent any messages in this chat yet.</div>}
+        {!loading && ((state.mode === 'all' && query) || (state.mode === 'mine' && nPrompts > 0) || (state.mode === 'qa' && nTurns > 0)) && results.length === 0 && (
           <div className="text-muted mono text-xs px-2 py-2">no matches for “{query}”</div>
         )}
         {!canJump && results.length > 0 && (
           <div className="text-[11px] mono text-warn/80 px-2 pb-2">This terminal can’t be scrolled to a message (classic tmux session) — results are read-only.</div>
         )}
-        {shown.map((ri, vi) => {
+        {state.mode === 'qa' &&
+          shown.map((ri, vi) => (
+            <QaCard
+              key={turns[ri].qIdx}
+              t={turns[ri]}
+              query={query}
+              vi={vi}
+              on={vi === sel}
+              canJump={canJump}
+              fail={fails[ri]}
+              onSelect={() => setSel(vi)}
+              onJumpAnswer={() => jump(vi)}
+              onJumpQuestion={() => jump(vi, true)}
+            />
+          ))}
+        {state.mode !== 'qa' && shown.map((ri, vi) => {
           const r = results[ri];
-          const [label, color] = ROLE(r.it.kind);
+          const [label, color] = r.it.peer ? ['other agent', 'text-warn'] : ROLE(r.it.kind);
           const when = whenLabel(r.it.ts);
           const on = vi === sel;
           return (

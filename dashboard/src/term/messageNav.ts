@@ -41,12 +41,17 @@ function startsMessage(buf: IBuffer, y: number, cell: IBufferCell): boolean {
   );
 }
 
-/** Every message you sent that is still in the scrollback, oldest first. Empty on the alt screen. */
-export function findSentMessages(term: Terminal): SentMessage[] {
+// A message another loom agent typed into this chat (core/sessions.PEER_PREFIX) is drawn as a `❯` row exactly like yours; its first row starts with this.
+const PEER_ROW = 'messagefromanotheragentinloom';
+const isPeerRow = (text: string): boolean => text.replace(/[^\p{L}\p{N}]+/gu, '').toLowerCase().startsWith(PEER_ROW);
+
+/** Every `❯` message in the scrollback that is still there, oldest first. Empty on the alt screen. By default that includes the ones other agents sent
+ *  (the transcript counts them too, so locating a message by position needs them); `skipPeers` leaves them out — "jump to MY messages". */
+export function findSentMessages(term: Terminal, opts: { skipPeers?: boolean } = {}): SentMessage[] {
   const buf = term.buffer.active;
   if (buf.type !== 'normal') return [];
   const cell = buf.getNullCell();
-  const found: (SentMessage & { hint: boolean; chained: boolean })[] = [];
+  const found: (SentMessage & { hint: boolean; chained: boolean; peer: boolean })[] = [];
   for (let y = 0; y < buf.length; y++) {
     if (!startsMessage(buf, y, cell)) continue;
     let end = y + 1;
@@ -57,6 +62,7 @@ export function findSentMessages(term: Terminal): SentMessage[] {
       rows: end - y,
       hint: PENDING_HINT.test(buf.getLine(end)?.translateToString(true) ?? ''),
       chained: startsMessage(buf, end, cell),
+      peer: isPeerRow(buf.getLine(y)?.translateToString(true) ?? ''),
     });
     y = end - 1;
   }
@@ -65,7 +71,7 @@ export function findSentMessages(term: Terminal): SentMessage[] {
   let pending = false;
   for (let i = found.length - 1; i >= 0; i--) {
     pending = found[i].hint || (found[i].chained && pending);
-    if (!pending) out.push({ row: found[i].row, rows: found[i].rows });
+    if (!pending && !(opts.skipPeers && found[i].peer)) out.push({ row: found[i].row, rows: found[i].rows });
   }
   return out.reverse();
 }
@@ -131,7 +137,7 @@ export function createMessageNav(term: Terminal, beforeScroll: () => void): Mess
 
   return {
     step(dir) {
-      const msgs = findSentMessages(term);
+      const msgs = findSentMessages(term, { skipPeers: true }); // ⌘↑/⌘↓ walk YOUR messages — not the ones other agents sent in
       if (!msgs.length) return { kind: 'none' };
       const ref = reference();
       let i: number;

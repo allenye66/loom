@@ -132,6 +132,8 @@ Full code map + data flow + the WS protocol: **`docs/ARCHITECTURE.md`**.
   without searching the conversation: agents run `loom artifact add <path|url> -t … -n …`, loom finds published Artifacts / report-like files in the transcript on its own,
   and the Haiku session summary (D33) adds verified claims. Files get a durable copy in `~/.loom/artifacts/` (served sandboxed, by id). The chat header's `▦ N` opens a
   per-chat drawer; the sidebar's "▦ artifacts" searches across all chats; Find a session matches on them too.
+- **Q&A** (D43) — the header's `Q&A` (also a scope in `search`) lists each question *you* asked with the agent's answer, readable in place (copy, expand, jump the terminal to the question or the answer) — with the 50 messages other agents sent in, the narration and the tool calls counted and collapsed instead of buried between you and the answer.
+  `my messages` and `↑ my msg` (⌘↑) now skip messages other agents sent. Built read-only from the transcript; queued mid-turn messages (which Claude records as `queued_command` attachments, not user turns) are now in it.
 - **`↻` redraw / restart** (D35) — the chat header's `↻` fixes a terminal that went wonky after a resize: *redraw* (instant, changes nothing) or *restart* the agent in place (same
   conversation, relaunched at the current width — inline text is hard-wrapped at print time, so only a relaunch re-wraps it). It asks first if the agent is mid-turn or you have unsent text.
 - **PR scout** (D29) — while you're on a chat, a per-minute scan links PRs the transcript scraper missed (branch→PR

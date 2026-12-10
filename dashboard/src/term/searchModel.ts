@@ -6,7 +6,7 @@ import { findSentMessages } from './messageNav';
 // raw text: both sides are reduced to their letters and digits (`alnum`), which is immune to wrapping, bullets, `**bold**`, backticks and spacing.
 // Your own prompts are matched positionally too (they're drawn as shaded `❯` rows — messageNav.findSentMessages), which survives the placeholder cases.
 
-export type SearchMode = 'all' | 'mine';
+export type SearchMode = 'all' | 'mine' | 'qa';
 
 /** One-line description of a tool call (shared with the copy panel). */
 export function toolLine(t: any): string {
@@ -62,6 +62,17 @@ export function isPrompt(it: any): boolean {
   return true;
 }
 
+/** What loom's `chats send` puts on the first line of a message one AGENT types into another's chat (core/sessions.PEER_PREFIX). */
+export const PEER_PREFIX = '[message from another agent in loom';
+
+/** A message another loom agent sent into this chat — drawn as a `❯` row in the terminal like yours (so `isPrompt` is true for it), but not yours. */
+export function isPeer(it: any): boolean {
+  return it?.kind === 'user' && (it.peer === true || String(it.text ?? '').trimStart().startsWith(PEER_PREFIX));
+}
+
+/** A message YOU sent: a prompt that no other agent wrote. This — not `isPrompt`, which mirrors what the terminal draws — is what "my messages" and Q&A are about. */
+export const isMine = (it: any): boolean => isPrompt(it) && !isPeer(it);
+
 export interface Result {
   idx: number; // position in the transcript (chronological)
   it: any;
@@ -77,7 +88,7 @@ export function computeResults(items: any[] | undefined, query: string, mode: Se
   if (mode === 'mine') {
     let n = 0;
     items.forEach((it, idx) => {
-      if (!isPrompt(it)) return;
+      if (!isMine(it)) return;
       n++;
       const text = String(it.text ?? '') || '[image]';
       const snip = q ? makeSnippet(text, q) : { text: text.replace(/\s+/g, ' ').trim().slice(0, 240) + (text.length > 240 ? ' …' : ''), count: 0 };
@@ -89,11 +100,11 @@ export function computeResults(items: any[] | undefined, query: string, mode: Se
   const ql = q.toLowerCase();
   let n = 0;
   items.forEach((it, idx) => {
-    if (isPrompt(it)) n++;
+    if (isMine(it)) n++;
     const content = itemContent(it);
     if (!content.toLowerCase().includes(ql)) return;
     const snip = makeSnippet(content, q);
-    if (snip) out.push({ idx, it, snip, n: isPrompt(it) ? n : null });
+    if (snip) out.push({ idx, it, snip, n: isMine(it) ? n : null });
   });
   return out;
 }
