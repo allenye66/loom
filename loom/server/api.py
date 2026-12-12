@@ -44,6 +44,7 @@ from loom.core import (
     prnote,
     prscout,
     sessindex,
+    recovery,
     registry,
     repos,
     sessions,
@@ -1463,6 +1464,40 @@ def list_terminals(detached: bool = False) -> dict:
     working-pulse / 'needs you' indicators. `detached` also lists running agents loom hasn't
     re-attached since a restart (the `loom` CLI's status column)."""
     return {"terminals": terminals.list_active(detached=detached)}
+
+
+@router.get("/recovery")
+def list_recovery() -> dict:
+    """Every chat that is stopped on an API error / crash loom is retrying, gave up on, or won't retry (core/recovery.py, D45) — what the
+    sidebar's chips show. A separate list from /terminals: a crashed agent has no terminal row while loom is restarting it."""
+    return {"recovery": recovery.snapshot()}
+
+
+@router.get("/chats/{sid}/recovery")
+def get_recovery(sid: str) -> dict:
+    """Is this chat stopped on an API error (or a crash) that loom is retrying / has given up on? null when not."""
+    return {"recovery": recovery.public(sessions.canonical_id(sid))}
+
+
+@router.post("/chats/{sid}/recovery/retry")
+async def retry_recovery(sid: str) -> dict:
+    """"Retry now": nudge the chat's agent to continue, whatever the backoff schedule says."""
+    sid = sessions.canonical_id(sid)
+    try:
+        out = await recovery.retry_now(sid)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    except terminals.ComposerBusy as e:
+        raise HTTPException(409, str(e)) from e
+    return {"result": out, "recovery": recovery.public(sid)}
+
+
+@router.post("/chats/{sid}/recovery/stop")
+def stop_recovery(sid: str) -> dict:
+    """Stop retrying this chat's current API error (and dismiss its alert)."""
+    sid = sessions.canonical_id(sid)
+    recovery.stop(sid)
+    return {"recovery": recovery.public(sid)}
 
 
 class UploadIn(BaseModel):

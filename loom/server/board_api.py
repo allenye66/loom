@@ -30,10 +30,12 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel
 
-from loom.core import board, categories, events, inbox, radar, terminals, workspace
+from loom.core import board, categories, events, inbox, radar, recovery, terminals, workspace
 from loom.core.mentions import mention_tokens, resolve_token
 from loom.server.inbox_api import _enrich
 from loom.server.api import _chat_cwd
+
+_bg: set[asyncio.Task] = set()  # fire-and-forget tasks (a bare create_task can be garbage-collected mid-flight)
 
 router = APIRouter()
 
@@ -274,6 +276,8 @@ async def prompt_context(sid: str, request: Request) -> str:
         prompt, session_id = str(data.get("prompt") or ""), data.get("session_id")
     with contextlib.suppress(Exception):
         await run_in_threadpool(events.record, sid, "UserPromptSubmit", session_id)
+    with contextlib.suppress(Exception):
+        recovery.on_prompt(sid, prompt)  # the user (or a peer) is talking to the chat: stop retrying an API error in it
     try:
         return await run_in_threadpool(lambda: workspace.prompt_context(sid, prompt, session_id=session_id))
     except Exception:  # noqa: BLE001
@@ -286,7 +290,11 @@ async def chat_event(sid: str, request: Request) -> str:
     with an empty body: a SessionStart hook's stdout is injected into the conversation."""
     with contextlib.suppress(Exception):
         data = json.loads(await request.body() or b"{}")
-        await run_in_threadpool(events.record, sid, str(data.get("hook_event_name") or ""), data.get("session_id"))
+        name = str(data.get("hook_event_name") or "")
+        await run_in_threadpool(events.record, sid, name, data.get("session_id"))
+        if name in ("Stop", "StopFailure"):
+            _bg.add(t := asyncio.create_task(recovery.on_event(sid, name, data)))  # off the hook's request: its curl has a 2 s timeout
+            t.add_done_callback(_bg.discard)
     return ""
 
 

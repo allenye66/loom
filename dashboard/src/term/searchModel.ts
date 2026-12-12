@@ -64,10 +64,14 @@ export function isPrompt(it: any): boolean {
 
 /** What loom's `chats send` puts on the first line of a message one AGENT types into another's chat (core/sessions.PEER_PREFIX). */
 export const PEER_PREFIX = '[message from another agent in loom';
+/** …and what loom itself types in to get a chat going after an API error (core/recovery.py): not you either. */
+export const LOOM_PREFIX = '[message from loom';
 
 /** A message another loom agent sent into this chat — drawn as a `❯` row in the terminal like yours (so `isPrompt` is true for it), but not yours. */
 export function isPeer(it: any): boolean {
-  return it?.kind === 'user' && (it.peer === true || String(it.text ?? '').trimStart().startsWith(PEER_PREFIX));
+  if (it?.kind !== 'user') return false;
+  const t = String(it.text ?? '').trimStart();
+  return it.peer === true || t.startsWith(PEER_PREFIX) || t.startsWith(LOOM_PREFIX);
 }
 
 /** A message YOU sent: a prompt that no other agent wrote. This — not `isPrompt`, which mirrors what the terminal draws — is what "my messages" and Q&A are about. */

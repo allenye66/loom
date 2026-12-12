@@ -134,7 +134,28 @@ CREATE TABLE IF NOT EXISTS quotes (
     ctx     TEXT NOT NULL DEFAULT '{}' -- where it sits in that chat (core/quotes.context_for), computed at copy time
 );
 CREATE INDEX IF NOT EXISTS quotes_created ON quotes (created);
+CREATE TABLE IF NOT EXISTS recovery (
+    chat_id TEXT PRIMARY KEY,
+    state   TEXT NOT NULL,                       -- JSON: the chat's API-error recovery state (core/recovery.py, D45)
+    updated REAL NOT NULL
+);
 """
+
+# Columns added after a table first shipped: CREATE TABLE IF NOT EXISTS leaves an existing table as it was, so these are added by hand (once).
+_ADD_COLUMNS = (
+    ("inbox", "kind", "TEXT NOT NULL DEFAULT 'question'"),  # question (an agent asks you) | alert (loom tells you something went wrong)
+    ("inbox", "meta", "TEXT"),                              # JSON, e.g. {"retry": true}
+)
+
+
+def _migrate(con: sqlite3.Connection) -> None:
+    for table, col, decl in _ADD_COLUMNS:
+        have = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
+        if col not in have:
+            try:
+                con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+            except sqlite3.OperationalError:  # another connection added it between the check and now
+                pass
 
 _init_lock = threading.Lock()
 _initialised: set[str] = set()
@@ -152,6 +173,7 @@ def connect():
             with _init_lock:
                 con.execute("PRAGMA journal_mode=WAL")
                 con.executescript(SCHEMA)
+                _migrate(con)
                 _initialised.add(path)
         con.execute("PRAGMA synchronous=NORMAL")
         yield con

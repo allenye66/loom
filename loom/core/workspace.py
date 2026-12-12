@@ -239,8 +239,9 @@ def _quotes_note(chat_id: str, prompt: str, session_id: str | None) -> str:
 def _answer_note(chat_id: str, prompt: str) -> str:
     """If the chat has unanswered `loom notify` items and the user is now writing in it, say which
     question this message answers (and close the items). A message another agent sent doesn't count."""
-    if "[message from another agent in loom" in (prompt or "")[:400]:
-        return ""
+    head = (prompt or "")[:400]
+    if "[message from another agent in loom" in head or "[message from loom" in head:
+        return ""  # a peer's message (or loom's own retry nudge) doesn't answer a question the user was asked
     try:
         items = inbox.resolve_chat(chat_id, "chat")
     except Exception:  # noqa: BLE001 — never let a notification table problem break a user's message

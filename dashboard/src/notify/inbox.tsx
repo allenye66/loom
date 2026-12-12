@@ -6,12 +6,14 @@ import { BellIcon, BellOffIcon } from '../ui/icons';
 import { toast } from '../ui/toast';
 import { useNotifyEnabled } from './enabled';
 
-/** One notification an agent pushed with `loom notify` — a question it needs the user to answer. */
+/** One notification: a question an agent pushed with `loom notify`, or (`kind: 'alert'`) loom telling you a chat stopped on an API error and why (D45). */
 export type InboxItem = {
   id: number;
   chat_id: string;
   text: string;
   created: number;
+  kind?: 'question' | 'alert';
+  meta?: { retry?: boolean };
   status: 'open' | 'answered' | 'dismissed';
   chat_name: string;
   repo?: string | null;
@@ -116,7 +118,7 @@ export function NotifyPanel() {
       className="fixed left-3 top-11 z-[60] w-[400px] max-w-[calc(100vw-24px)] max-h-[75vh] flex flex-col rounded-lg border border-edge bg-surface shadow-2xl shadow-black/60"
     >
       <div className="flex items-center gap-2 px-3 py-2 border-b border-edge shrink-0">
-        <span className="text-[12px] font-semibold">Needs your answer</span>
+        <span className="text-[12px] font-semibold">Needs you</span>
         <span className="text-[10px] mono text-muted">{items.length ? `${items.length} open` : ''}</span>
         <div className="flex-1" />
         {items.length > 1 && (
@@ -184,6 +186,18 @@ function Card({ it }: { it: InboxItem }) {
     await fetch(`/api/inbox/${it.id}/dismiss`, { method: 'POST' });
     refresh();
   };
+  const retry = async () => {
+    setBusy(true);
+    setErr(null);
+    const r = await fetch(`/api/chats/${it.chat_id}/recovery/retry`, { method: 'POST' }).catch(() => null);
+    setBusy(false);
+    if (r?.ok) {
+      toast(`asked ${it.chat_name} to continue`, { kind: 'ok' });
+      return refresh();
+    }
+    setErr(String((await r?.json().catch(() => null))?.detail ?? 'could not retry'));
+  };
+  const alert = it.kind === 'alert';
   return (
     <div className={`px-3 py-2.5 border-b border-edge last:border-b-0 ${it.muted ? 'opacity-60' : ''}`}>
       <div className="flex items-center gap-1.5 text-[11px] mono mb-1">
@@ -196,8 +210,20 @@ function Card({ it }: { it: InboxItem }) {
           ✕
         </button>
       </div>
-      <div className="text-[12px] leading-snug whitespace-pre-wrap break-words text-ink">{it.text}</div>
-      <div className="mt-2 flex items-end gap-1.5">
+      <div className={`text-[12px] leading-snug whitespace-pre-wrap break-words ${alert ? 'text-warn' : 'text-ink'}`}>{it.text}</div>
+      {alert && (
+        <div className="mt-2 flex items-center gap-1.5">
+          {it.meta?.retry && (
+            <button onClick={retry} disabled={busy} className="text-[11px] px-2 py-1 rounded bg-accent/15 text-accent border border-accent-dim disabled:opacity-40 shrink-0" title="send the agent “continue” now">
+              {busy ? '…' : 'retry now'}
+            </button>
+          )}
+          <button onClick={go} className="text-[11px] px-2 py-1 rounded border border-edge text-muted hover:text-ink shrink-0">
+            open
+          </button>
+        </div>
+      )}
+      {!alert && <div className="mt-2 flex items-end gap-1.5">
         <textarea
           value={text}
           onChange={(e) => setText(e.target.value)}
@@ -221,7 +247,7 @@ function Card({ it }: { it: InboxItem }) {
         <button onClick={go} className="text-[11px] px-2 py-1 rounded border border-edge text-muted hover:text-ink shrink-0">
           open
         </button>
-      </div>
+      </div>}
       {err && <div className="mt-1 text-[10px] text-bad break-words">{err}</div>}
     </div>
   );

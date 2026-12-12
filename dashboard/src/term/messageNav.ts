@@ -42,8 +42,11 @@ function startsMessage(buf: IBuffer, y: number, cell: IBufferCell): boolean {
 }
 
 // A message another loom agent typed into this chat (core/sessions.PEER_PREFIX) is drawn as a `❯` row exactly like yours; its first row starts with this.
-const PEER_ROW = 'messagefromanotheragentinloom';
-const isPeerRow = (text: string): boolean => text.replace(/[^\p{L}\p{N}]+/gu, '').toLowerCase().startsWith(PEER_ROW);
+const PEER_ROWS = ['messagefromanotheragentinloom', 'messagefromloom']; // …or from loom itself (its API-error retry nudge)
+const isPeerRow = (text: string): boolean => {
+  const flat = text.replace(/[^\p{L}\p{N}]+/gu, '').toLowerCase();
+  return PEER_ROWS.some((p) => flat.startsWith(p));
+};
 
 /** Every `❯` message in the scrollback that is still there, oldest first. Empty on the alt screen. By default that includes the ones other agents sent
  *  (the transcript counts them too, so locating a message by position needs them); `skipPeers` leaves them out — "jump to MY messages". */

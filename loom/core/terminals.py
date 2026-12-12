@@ -921,6 +921,10 @@ class PtyTerminalSession(_SessionBase):
         with contextlib.suppress(Exception):
             _marker_path(self.chat_id).unlink(missing_ok=True)
         _registry.pop(self.key, None)
+        if not self._closed:  # an exit nobody asked for (close() and reload() detach first, so they never get here)
+            for hook in list(exit_hooks):
+                with contextlib.suppress(Exception):
+                    asyncio.create_task(hook(self.chat_id, self.cwd))
 
     async def close(self) -> None:
         """Hard stop: kill the daemon (SIGTERM its pgroup) + detach. Used on delete /
@@ -992,6 +996,10 @@ class PtyTerminalSession(_SessionBase):
                     timeout=_SEND_TIMEOUT,
                 )
         await self.repaint()
+
+
+# Called (chat_id, cwd) when a pty session's agent process went away on its own — not via close/reload. core/recovery.py listens (D45).
+exit_hooks: list = []
 
 
 # --- registry API -------------------------------------------------------------

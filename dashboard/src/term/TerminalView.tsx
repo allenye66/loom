@@ -9,6 +9,7 @@ import { PrBadges } from '../components/PrBadges';
 import { Spinner } from '../components/Spinner';
 import { ServiceLogsPanel, useLogsPanel } from '../components/ServiceLogsPanel';
 import { SetupStrip } from '../chat/SetupStrip';
+import { RecoveryStrip } from '../chat/RecoveryStrip';
 import { ArtifactsPanel } from '../artifacts/ArtifactsPanel';
 import { useChatArtifacts } from '../artifacts/artifactsApi';
 import { NotesPanel } from '../notes/NotesPanel';
@@ -1082,6 +1083,8 @@ export function TerminalView({
             <BoardChip chatId={resume} />
           </div>
         )}
+
+        {resume && <RecoveryStrip chatId={resume} />}
 
         {task && (
           <SetupStrip

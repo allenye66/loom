@@ -1,4 +1,4 @@
-import { isMine, isPeer, PEER_PREFIX, type Result } from './searchModel';
+import { isMine, isPeer, LOOM_PREFIX, PEER_PREFIX, type Result } from './searchModel';
 
 // Q&A (D43): your messages, each with the agent's answer — built read-only from the saved transcript.
 //
@@ -39,6 +39,7 @@ export function parsePeer(text: string): { label: string; body: string } {
   const m = /^\[message from another agent in loom\s*[—-]\s*([^\]]*?),\s*not the user\]\s*/.exec(t);
   if (m) return { label: m[1], body: t.slice(m[0].length) };
   const nl = t.indexOf('\n');
+  if (t.startsWith(LOOM_PREFIX)) return { label: 'loom', body: nl === -1 ? t.slice(LOOM_PREFIX.length) : t.slice(nl + 1) }; // loom's own retry nudge
   return { label: 'another agent', body: nl === -1 ? t.slice(PEER_PREFIX.length) : t.slice(nl + 1) };
 }
 

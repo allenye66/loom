@@ -86,6 +86,8 @@ async def reply(item_id: int, body: ReplyIn) -> dict:
         raise HTTPException(400, "empty reply")
     if it["status"] != "open":
         raise HTTPException(409, f"already {it['status']}")
+    if it.get("kind") == "alert":
+        raise HTTPException(400, "that's an alert from loom, not a question — open the chat to continue it, or use retry")
     sid = it["chat_id"]
     cwd = await run_in_threadpool(_chat_cwd, sid)
     q = " ".join(it["text"].split())

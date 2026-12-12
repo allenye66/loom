@@ -34,12 +34,14 @@ import {
   useTaskActions,
   type AgentId,
   type Chat,
+  type Recovery,
   type Repo,
   type Task,
 } from '../api';
 import { AgentIcon } from '../components/AgentIcon';
 import { Spinner } from '../components/Spinner';
 import { setupBad, setupBusy } from './SetupStrip';
+import { recoveryChip } from './RecoveryStrip';
 import { toast, toastAction } from '../ui/toast';
 import { EyeIcon, EyeOffIcon, PencilIcon } from '../ui/icons';
 
@@ -518,6 +520,12 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
     refetchInterval: 2000,
   });
   const termById = new Map((termData ?? []).map((t) => [t.chat_id, t]));
+  // Chats stopped on an API error / crash that loom is retrying, gave up on, or won't retry (D45) — its own list: a crashed agent has no terminal row.
+  const { data: recoveryData } = useQuery({
+    queryKey: ['recovery'],
+    queryFn: () => fetch('/api/recovery').then((r) => r.json()).then((d) => (d.recovery ?? {}) as Record<string, Recovery>),
+    refetchInterval: 3000,
+  });
   const hiddenRepoNames = useHiddenRepoNames();
   const allTaskChats = (chatList ?? []).filter(
     (c) => (c.task != null || (c.cwd && worktreeSet.has(c.cwd))) && !(c.repo && hiddenRepoNames.has(c.repo)),
@@ -965,6 +973,17 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
             <AgentIcon agent={r.agent} />
           </span>
         )}
+        {recoveryData?.[r.id] && (() => {
+          const c = recoveryChip(recoveryData[r.id]);
+          return (
+            <span
+              title={`${recoveryData[r.id].text || recoveryData[r.id].label} — open the chat for details`}
+              className={`text-[9px] mono shrink-0 ${c.tone === 'bad' ? 'text-bad' : c.tone === 'warn' ? 'text-warn' : 'text-accent animate-pulse'}`}
+            >
+              {c.text}
+            </span>
+          );
+        })()}
         {setupBusy(tk) && (
           <span title={`installing deps — ${tk?.setup?.command ?? 'setup'}. The chat is usable meanwhile; the agent has been told.`} className="text-[9px] mono text-accent shrink-0 animate-pulse">
             installing…

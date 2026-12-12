@@ -11,6 +11,20 @@ export type ServiceProc = { name: string; pid?: number | null; port?: number | n
 export type Git = { branch?: string; dirty?: boolean; ahead?: number; behind?: number };
 export type TestRun = { running: boolean; exit_code: number | null; command?: string } | null;
 export type AgentId = 'claude' | 'grok' | 'codex';
+/** A chat stopped on an API error (or a crashed agent process) that loom is retrying / gave up on / won't retry (core/recovery.py, D45). */
+export type Recovery = {
+  status: 'retrying' | 'nudged' | 'gave_up' | 'blocked';
+  kind: 'transient' | 'unknown' | 'crash' | 'usage' | 'auth' | 'model' | 'context' | 'other';
+  label: string; // "529 overloaded", "weekly limit", "connection lost mid-response"
+  text: string;
+  attempts: number;
+  max: number;
+  next_in: number | null; // seconds until the next automatic retry (as of the poll)
+  reset: string | null; // a usage limit's reset time, as Claude printed it
+  advice: string;
+  since: number;
+  can_retry: boolean;
+};
 /** A worktree's `.loom.yaml` `setup:` run (core/setuprun.py). `running` while it installs; the chat is usable meanwhile. */
 export type SetupStatus = {
   status: 'running' | 'done' | 'failed' | 'timeout' | 'interrupted';

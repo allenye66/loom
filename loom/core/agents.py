@@ -98,6 +98,8 @@ def _claude_settings(chat_id: str, *, fullscreen: bool) -> dict:
         "theme": "dark",
         "hooks": {
             "Stop": [{"hooks": [{"type": "command", "command": f"touch {mark}"}, ev]}],
+            # The turn ended on an API error instead of a normal Stop (core/recovery.py retries the flaky ones). Also "needs you": the agent is waiting.
+            "StopFailure": [{"hooks": [{"type": "command", "command": f"touch {mark}"}, ev]}],
             "Notification": [{"hooks": [{"type": "command", "command": f"touch {mark}"}, ev]}],
             "SessionStart": [{"hooks": [ev]}],
             "SessionEnd": [{"hooks": [ev]}],
