@@ -60,6 +60,7 @@ async def _lifespan(_app: FastAPI):
     # Chats whose conversation came out under another session id before bindings existed get bound
     # now (off the request path; a stat per task, a transcript scan only for the rare mismatch).
     asyncio.get_running_loop().run_in_executor(None, sessions.repair_all)
+    asyncio.get_running_loop().run_in_executor(None, sessions.build_index)  # warm the transcript index (D46): serves the persisted one at once, refreshes in the background
     lag = asyncio.create_task(perf.loop_lag_monitor()) if perf.enabled() else None
     with contextlib.suppress(Exception):
         setuprun.recover()  # a setup the previous loom was running when it died becomes `interrupted` (re-runnable), never "installing…" forever

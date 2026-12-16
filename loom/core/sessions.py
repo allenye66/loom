@@ -23,7 +23,11 @@ import json
 import os
 import re
 import shutil
+import threading
+import time
 import uuid
+import zlib
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote
@@ -53,14 +57,14 @@ def _read_json(path: Path, default):
     return default
 
 
-def _write_json(path: Path, data) -> None:
+def _write_json(path: Path, data, compact: bool = False) -> None:
     ensure_dirs()
     # Unique temp per writer: FastAPI serves these reads from a threadpool, so several
     # build_index() calls can write the cache at once. A shared "<name>.tmp" lets one
     # os.replace rename it away before another's runs → FileNotFoundError.
     tmp = path.with_suffix(path.suffix + f".{uuid.uuid4().hex}.tmp")
     try:
-        tmp.write_text(json.dumps(data, indent=2, sort_keys=True))
+        tmp.write_text(json.dumps(data, separators=(",", ":")) if compact else json.dumps(data, indent=2, sort_keys=True))
         os.replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -209,6 +213,21 @@ class _PrEvidence:
                 if "/pull/" in line:
                     self.sight_text(json.dumps(b.get("content")), ts)
 
+    def merged(self, other: "_PrEvidence") -> "_PrEvidence":
+        """This evidence plus `other`'s, exactly as if `other`'s records had been fed in after ours (first start wins, latest end wins, earliest sighting wins)."""
+        m = _PrEvidence()
+        m.starts, m.ends = dict(self.starts), dict(self.ends)
+        m.seen = {k: list(v) for k, v in self.seen.items()}
+        for tid, ts in other.starts.items():
+            m.start(tid, ts)
+        for tid, ts in other.ends.items():
+            m.end(tid, ts)
+        for key, (ts, src) in other.seen.items():
+            cur = m.seen.get(key)
+            if cur is None or (ts and ts < (cur[0] or ts)):
+                m.seen[key] = [ts, src]
+        return m
+
     def dump(self) -> dict:
         # Windows only matter when a PR was sighted; they're whole seconds, and spans closer
         # than _WINDOW_GAP are merged (lossless: created_prs pads each side by that much anyway).
@@ -243,73 +262,156 @@ def _claude_subagent_evidence(path: Path, ev: _PrEvidence) -> None:
             continue
 
 
-def _parse_transcript(path: Path) -> dict:
-    title = preview = first_prompt = branch = cwd = created = pr_repo = None
-    prs: set = set()
-    ev = _PrEvidence()
-    n_user = n_assistant = 0
+_HEAD_BYTES = 4096  # fingerprint of a transcript's start …
+_TAIL_BYTES = 64    # … and of the last bytes we consumed: if either changed, the file was rewritten, not appended to
+
+
+class _ClaudeScan:
+    """The fold over one claude transcript's lines, RESUMABLE: it remembers how far it read (`offset`, always just past a complete line) and everything it
+    accumulated, so a transcript that grew by a few KB costs a few KB of parsing instead of a full re-read (D46). Transcripts are append-only; `resumable`
+    checks that (fingerprints of the start and of the last consumed bytes) and anything else falls back to a fresh scan."""
+
+    def __init__(self) -> None:
+        self.title = self.preview = self.first_prompt = self.branch = self.cwd = self.created = self.pr_repo = None
+        self.prs: set = set()
+        self.ev = _PrEvidence()
+        self.n_user = self.n_assistant = 0
+        self.offset = 0
+        self.head_crc: int | None = None
+        self.head_len = 0  # how many bytes `head_crc` covers (a transcript under 4 KB when first scanned has a shorter head: the rest was not there yet)
+        self.tail = b""
+        self.sub_sig: tuple | None = None
+        self.sub_ev = _PrEvidence()
+
+    def feed(self, line: str) -> bool:
+        """One jsonl line → the state. False if it wasn't valid JSON (a half-written line, or junk)."""
+        line = line.strip()
+        if not line:
+            return True
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            return False
+        t = rec.get("type")
+        if t == "queue-operation" and "<task-notification>" in line:
+            self.ev.claude_record(rec, line)
+        if t == "ai-title":
+            self.title = rec.get("aiTitle") or self.title
+        elif t == "last-prompt":
+            self.preview = rec.get("lastPrompt") or self.preview
+        elif t == "pr-link":
+            pr = _pr_from_record(rec)
+            if pr:
+                self.prs.add(pr)
+            if rec.get("prRepository"):
+                self.pr_repo = rec["prRepository"]
+            if pr and rec.get("prRepository") and str(pr).isdigit():
+                self.ev.sight(rec["prRepository"], pr, _parse_iso_ts(rec.get("timestamp")), "pr-link")
+        elif t in ("user", "assistant"):
+            self.ev.claude_record(rec, line)
+            if t == "user":
+                self.n_user += 1
+                if self.first_prompt is None:
+                    text = _extract_text(rec.get("message"))
+                    if text and not _is_local_command_noise(text):
+                        self.first_prompt = text
+            else:
+                self.n_assistant += 1
+            if self.cwd is None and rec.get("cwd"):
+                self.cwd = rec.get("cwd")
+            if rec.get("gitBranch"):
+                self.branch = rec["gitBranch"]
+            if self.created is None and rec.get("timestamp"):
+                self.created = rec["timestamp"]
+        return True
+
+    def resumable(self, path: Path, size: int) -> bool:
+        if self.offset <= 0 or size < self.offset or self.head_crc is None:
+            return False
+        try:
+            with path.open("rb") as f:
+                if zlib.crc32(f.read(self.head_len)) != self.head_crc:
+                    return False
+                f.seek(self.offset - len(self.tail))
+                return f.read(len(self.tail)) == self.tail
+        except OSError:
+            return False
+
+    def read_from(self, path: Path) -> None:
+        """Consume the complete lines after `offset` (and a final unterminated line only if it is already valid JSON)."""
+        try:
+            with path.open("rb") as f:
+                if self.head_crc is None:
+                    head = f.read(_HEAD_BYTES)
+                    self.head_crc, self.head_len = zlib.crc32(head), len(head)
+                f.seek(self.offset)
+                pos = self.offset
+                for raw in f:
+                    if raw.endswith(b"\n"):
+                        self.feed(raw.decode("utf-8", errors="replace"))
+                        pos += len(raw)
+                    else:  # the writer is mid-line: take it only if it is a whole record already
+                        if self.feed(raw.decode("utf-8", errors="replace")):
+                            pos += len(raw)
+                        break
+                if pos != self.offset:
+                    f.seek(max(0, pos - _TAIL_BYTES))
+                    self.tail = f.read(min(_TAIL_BYTES, pos))
+                    self.offset = pos
+        except OSError:
+            pass
+
+
+def _sub_signature(path: Path) -> tuple:
+    d = path.parent / path.stem / "subagents"
+    out = []
     try:
-        with path.open("r", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                t = rec.get("type")
-                if t == "queue-operation" and "<task-notification>" in line:
-                    ev.claude_record(rec, line)
-                if t == "ai-title":
-                    title = rec.get("aiTitle") or title
-                elif t == "last-prompt":
-                    preview = rec.get("lastPrompt") or preview
-                elif t == "pr-link":
-                    pr = _pr_from_record(rec)
-                    if pr:
-                        prs.add(pr)
-                    if rec.get("prRepository"):
-                        pr_repo = rec["prRepository"]
-                    if pr and rec.get("prRepository") and str(pr).isdigit():
-                        ev.sight(rec["prRepository"], pr, _parse_iso_ts(rec.get("timestamp")), "pr-link")
-                elif t in ("user", "assistant"):
-                    ev.claude_record(rec, line)
-                    if t == "user":
-                        n_user += 1
-                        if first_prompt is None:
-                            text = _extract_text(rec.get("message"))
-                            if text and not _is_local_command_noise(text):
-                                first_prompt = text
-                    else:
-                        n_assistant += 1
-                    if cwd is None and rec.get("cwd"):
-                        cwd = rec.get("cwd")
-                    if rec.get("gitBranch"):
-                        branch = rec["gitBranch"]
-                    if created is None and rec.get("timestamp"):
-                        created = rec["timestamp"]
+        for f in d.glob("*.jsonl"):
+            st = f.stat()
+            out.append((f.name, st.st_size, st.st_mtime_ns))
     except OSError:
         pass
-    _claude_subagent_evidence(path, ev)
-    st = path.stat()
-    return {
-        **ev.dump(),
+    return tuple(sorted(out))
+
+
+def _scan_transcript(path: Path, scan: "_ClaudeScan | None") -> tuple[dict, "_ClaudeScan"]:
+    """The index row for a claude transcript, reusing `scan` (an earlier scan of the same file) when the file only grew. Returns (row, scan to keep)."""
+    st = path.stat()  # BEFORE reading: the recorded size can only be <= what we consumed, so a write that lands mid-scan is seen as a change next time
+    if scan is None or not scan.resumable(path, st.st_size):
+        scan = _ClaudeScan()
+    scan.read_from(path)
+    sig = _sub_signature(path)
+    if sig != scan.sub_sig:  # subagent transcripts (Task/Agent tool): re-read them only when one of them changed
+        scan.sub_ev = _PrEvidence()
+        _claude_subagent_evidence(path, scan.sub_ev)
+        scan.sub_sig = sig
+    sub = scan.sub_ev
+    ev = scan.ev.merged(sub) if (sub.starts or sub.ends or sub.seen) else scan.ev
+    d = ev.dump()
+    d["pr_seen"] = {k: list(v) for k, v in d["pr_seen"].items()}  # the row must not alias the live scan state
+    row = {
+        **d,
         "id": path.stem,
         "agent": "claude",
-        "title": title,
-        "preview": preview,
-        "first_prompt": first_prompt,
-        "branch": branch,
-        "cwd": cwd,
-        "prs": sorted(prs, key=str),
-        "pr_repo": pr_repo,
-        "created": created,
+        "title": scan.title,
+        "preview": scan.preview,
+        "first_prompt": scan.first_prompt,
+        "branch": scan.branch,
+        "cwd": scan.cwd,
+        "prs": sorted(scan.prs, key=str),
+        "pr_repo": scan.pr_repo,
+        "created": scan.created,
         "last_active": st.st_mtime,
         "size": st.st_size,
-        "n_user": n_user,
-        "n_assistant": n_assistant,
+        "n_user": scan.n_user,
+        "n_assistant": scan.n_assistant,
     }
+    return row, scan
+
+
+def _parse_transcript(path: Path) -> dict:
+    """A full parse of one transcript (no resumed state)."""
+    return _scan_transcript(path, None)[0]
 
 
 def _parse_iso_ts(value: str | None) -> float | None:
@@ -705,15 +807,106 @@ def repair_all() -> int:
     return n
 
 
-def build_index(force: bool = False) -> list[dict]:
-    """Re-parse only transcripts whose size/mtime changed; cache the rest.
+# --- the index: parsed in the BACKGROUND, never on a request (D46) --------------------------------------------------------------------------
+# Transcripts are append-only, there are hundreds of them (gigabytes; the active ones tens of MB each), and dozens are being written to at any moment. The old
+# build_index re-parsed any file whose size/mtime had changed IN FULL, on whichever request thread called it, with no sharing and re-reading + re-writing the
+# whole (pretty-printed) cache file each time — so a few dashboard polls re-parsed the same 90 MB transcripts in parallel, saturated the GIL and the worker
+# threads, and made unrelated requests (creating a chat!) queue for minutes. Now: ONE refresher at a time (singleflight) keeps an in-memory index fresh within
+# INDEX_TTL_S; a request returns whatever is there immediately (stale-while-revalidate); a growing transcript is resumed from where the last scan stopped
+# (_ClaudeScan) instead of re-read; and the persisted cache is compact and written at most every PERSIST_EVERY_S.
+INDEX_TTL_S = 2.0
+PERSIST_EVERY_S = 15.0
+_SCAN_KEEP = 160  # resumable scans kept in memory (the most recently touched transcripts); an evicted one costs one full re-parse the next time it grows
+_idx_lock = threading.Lock()  # one scan at a time
+_kick_lock = threading.Lock()
+_idx_out: dict | None = None  # last scan: cache key → row
+_idx_at = 0.0  # monotonic time that scan finished
+_idx_dirty = False
+_idx_persisted_at = 0.0
+_idx_bg = threading.Event()  # a background refresh is running
+_scans: "OrderedDict[str, _ClaudeScan]" = OrderedDict()
 
-    Cache keys are `claude:<id>` / `grok:<id>` / `codex:<id>` so the stores never
-    collide. The public `id` field is the raw session UUID — except codex rows
-    claimed by a loom chat's `agent_session_id` binding, which are re-keyed to that
-    loom chat id so every consumer (overlay, tasks, deep links) sees one chat.
-    """
-    cache = _read_json(INDEX_CACHE, {})
+
+def build_index(force: bool = False) -> list[dict]:
+    """Every session loom knows, from the in-memory index. Never parses a transcript on the calling thread — except `force=True` (a reindex), and the very first call
+    ever when there is no persisted cache. Within INDEX_TTL_S it is exactly what the last scan saw; after that a background refresh is started and THIS call
+    still returns at once with what it has.
+
+    Cache keys are `claude:<id>` / `grok:<id>` / `codex:<id>` so the stores never collide. The public `id` field is the raw session UUID — except codex rows
+    claimed by a loom chat's `agent_session_id` binding, which are re-keyed to that loom chat id so every consumer (overlay, tasks, deep links) sees one chat."""
+    out = _idx_out
+    if force:
+        out = _refresh_index(force=True)
+    elif out is None:
+        out = _first_index()
+    elif time.monotonic() - _idx_at >= INDEX_TTL_S:
+        _kick_refresh()
+    return _with_claims(out)
+
+
+def _first_index() -> dict:
+    """The first call in this process: serve what the last process persisted right away (the background refresh brings it up to date); only a machine
+    that has never indexed anything has to scan before answering."""
+    global _idx_out, _idx_at
+    with _idx_lock:
+        if _idx_out is not None:
+            return _idx_out
+        cached = _read_json(INDEX_CACHE, None)
+        if isinstance(cached, dict) and cached:
+            _idx_out, _idx_at = cached, 0.0
+        else:
+            cached = None
+    if cached is None:
+        return _refresh_index()
+    _kick_refresh()
+    return cached
+
+
+def _kick_refresh() -> None:
+    with _kick_lock:
+        if _idx_bg.is_set():
+            return
+        _idx_bg.set()
+
+    def run() -> None:
+        try:
+            _refresh_index()
+        except Exception:  # noqa: BLE001 — the next call tries again; a refresh must never take a thread (or the process) down
+            pass
+        finally:
+            _idx_bg.clear()
+
+    threading.Thread(target=run, name="index-refresh", daemon=True).start()
+
+
+def _refresh_index(force: bool = False) -> dict:
+    global _idx_out, _idx_at, _idx_dirty, _idx_persisted_at
+    started = time.monotonic()
+    with _idx_lock:
+        if not force and _idx_out is not None and _idx_at > started:
+            return _idx_out  # someone finished a scan while we waited for the lock: that one is fresh enough
+        prev = _idx_out or {}
+        out, changed = _scan_index(prev, force)
+        _idx_out, _idx_at = out, time.monotonic()
+        _idx_dirty = _idx_dirty or changed or out.keys() != prev.keys()
+        if _idx_dirty and (force or _idx_at - _idx_persisted_at >= PERSIST_EVERY_S):
+            _write_json(INDEX_CACHE, out, compact=True)
+            _idx_dirty, _idx_persisted_at = False, _idx_at
+        return out
+
+
+def _parse_claude(f: Path, key: str, force: bool) -> dict:
+    scan = None if force else _scans.get(key)
+    row, scan = _scan_transcript(f, scan)
+    _scans[key] = scan
+    _scans.move_to_end(key)
+    while len(_scans) > _SCAN_KEEP:
+        _scans.popitem(last=False)
+    return row
+
+
+def _scan_index(cache: dict, force: bool) -> tuple[dict, bool]:
+    """Walk every agent's session store and (re)parse only what changed since `cache` (the previous scan). Returns (rows by cache key, whether anything was re-parsed)."""
     out: dict[str, dict] = {}
     changed = force
 
@@ -734,9 +927,13 @@ def build_index(force: bool = False) -> list[dict]:
         )
         if unchanged:
             out[key] = cached
-        else:
+            return
+        try:
             out[key] = parse()
             changed = True
+        except OSError:  # the file vanished (or became unreadable) between listing and parsing: keep what we had, if anything
+            if cached:
+                out[key] = cached
 
     if CLAUDE_PROJECTS.exists():
         for proj in CLAUDE_PROJECTS.iterdir():
@@ -748,7 +945,7 @@ def build_index(force: bool = False) -> list[dict]:
                 except OSError:
                     continue
                 key = f"claude:{f.stem}"
-                _put(key, st.st_size, st.st_mtime, lambda f=f: _parse_transcript(f))
+                _put(key, st.st_size, st.st_mtime, lambda f=f, key=key: _parse_claude(f, key, force))
 
     if GROK_SESSIONS.exists():
         for group in GROK_SESSIONS.iterdir():
@@ -787,15 +984,16 @@ def build_index(force: bool = False) -> list[dict]:
             key = f"codex:{f.stem[-36:]}"
             _put(key, st.st_size, st.st_mtime, lambda f=f: _parse_codex_session(f))
 
-    # Only rewrite the cache when a transcript was added / removed / re-parsed. Under the
-    # sidebar's polling this is usually a no-op, which avoids a concurrent-write storm.
-    if changed or out.keys() != cache.keys():
-        _write_json(INDEX_CACHE, out)
+    for k in [k for k in _scans if k not in out]:  # a transcript that is gone needs no resumable state
+        _scans.pop(k, None)
+    return out, changed
 
+
+def _with_claims(out: dict) -> list[dict]:
+    """The rows as a fresh list, after the post-pass that depends on the overlay (so a new binding shows at once, without waiting for a scan): codex rows get
+    their titles from codex's own thread names (generated server-side after the first turns, so they can't be baked into the parse-time cache), and claimed
+    sessions are re-keyed (native uuid → loom chat id). Works on copies — never mutates the shared rows."""
     rows = list(out.values())
-    # Codex post-pass (on copies — never mutate cached rows): titles from codex's own
-    # thread names (generated server-side after the first turns, so they can't be baked
-    # into the parse-time cache), and claim re-keying (native uuid → loom chat id).
     claims = _session_claims()
     names = _codex_thread_names()
     if claims or names:
@@ -1071,7 +1269,13 @@ def list_chats(
 
 
 def get_chat(sid: str) -> dict | None:
-    return next((s for s in build_index() if s["id"] == sid), None)
+    row = next((s for s in build_index() if s["id"] == sid), None)
+    if row is None and time.monotonic() - _idx_at >= 0.5 and agents.find_claude_transcript(sid) is not None:
+        # A transcript that appeared since the last scan (a chat's first seconds): the index is up to INDEX_TTL_S behind, and "no such chat" would be
+        # wrong. Catch up now — incremental, and at most twice a second however often this is asked.
+        _refresh_index()
+        row = next((s for s in build_index() if s["id"] == sid), None)
+    return row
 
 
 # What api._sender_tag puts at the top of a message one loom agent types into another's chat.

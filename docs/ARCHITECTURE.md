@@ -113,8 +113,13 @@ root**, never from inside the worktree (so an untracked `.loom.yaml` is fine).
 
 ### Chat manager (read-only index + overlay)
 `sessions.build_index()` scans `~/.claude/projects/*/*.jsonl`, `~/.grok/sessions/**`
-and `~/.codex/sessions/**`, parsing only metadata (title/branch/PRs/prompts) with an
-mtime cache. `list_chats()` merges each with the `chats.json` overlay
+and `~/.codex/sessions/**`, parsing only metadata (title/branch/PRs/prompts). **It never parses on a request
+(D46):** one background refresher (singleflight, ≤ every 2 s) keeps an in-memory index fresh, a call returns what
+is there at once (stale-while-revalidate; only `force=True` and the very first call on a machine with no
+persisted cache block), a transcript that grew is *resumed* from the byte offset the last scan reached
+(`_ClaudeScan` — append-only, verified by a head + tail fingerprint, any rewrite → full re-parse), and the
+compact `sessions_index.json` is written at most every 15 s. The overlay post-pass (claims → re-key, codex thread
+names) runs per call on copies, so a new binding shows immediately. `list_chats()` merges each with the `chats.json` overlay
 (star/archive/hide/name/tags/description/agent), links it to a task (the task's chat
 link, else `cwd`), filters/searches, sorts. Delete = soft-trash: an overlay flag that
 unlists the chat — the transcript is never moved or modified (files an older version
