@@ -183,6 +183,8 @@ def _remove_files(task: Task, force: bool) -> None:
     # tools there via {slug}, e.g. the per-worktree vite dep cache) — they die with the task,
     # so caches can't outlive their worktrees and quietly pile up.
     shutil.rmtree(LOOM_HOME / "cache" / task.id, ignore_errors=True)
+    if not Path(task.worktree_path).exists():
+        return  # never created (e.g. `git worktree add` failed) — nothing to remove
     try:
         wt.remove_worktree(task.repo_root, task.worktree_path, force=force)
     except Exception:

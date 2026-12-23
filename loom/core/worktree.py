@@ -35,9 +35,37 @@ def add_worktree(repo_root: str, branch: str, worktree_path: str, base_branch: s
         remote_ref = f"origin/{base_branch}"
         has_remote = _run(["git", "rev-parse", "--verify", "--quiet", remote_ref], cwd=repo_root).returncode == 0
         base_ref = remote_ref if has_remote else base_branch
+        if not has_remote and not _ref_exists(repo_root, base_branch):
+            _ensure_base_exists(repo_root, base_branch)
         cp = _run(["git", "worktree", "add", "-b", branch, worktree_path, base_ref], cwd=repo_root)
     if cp.returncode != 0:
         raise RuntimeError(f"git worktree add failed: {cp.stderr.strip() or cp.stdout.strip()}")
+
+
+def _ref_exists(repo_root: str, ref: str) -> bool:
+    return _run(["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], cwd=repo_root).returncode == 0
+
+
+def _ensure_base_exists(repo_root: str, base_branch: str) -> None:
+    """The base branch doesn't resolve. If the repo has NO commits at all (a fresh `git init`),
+    give the base branch an empty root commit so there's something to branch from — built with
+    plumbing (commit-tree + update-ref) so the user's index/working tree are never touched.
+    Otherwise the base branch is simply missing → explain instead of git's cryptic error."""
+    has_any_commit = _run(["git", "rev-list", "-n1", "--all"], cwd=repo_root).stdout.strip() != ""
+    if has_any_commit:
+        raise RuntimeError(
+            f"base branch '{base_branch}' doesn't exist in {repo_root} (locally or on origin) — "
+            "create it, or set base_branch in the project config to a branch that exists"
+        )
+    empty_tree = _run(["git", "hash-object", "-t", "tree", "/dev/null"], cwd=repo_root).stdout.strip()
+    cp = _run(["git", "commit-tree", empty_tree, "-m", "Initial commit"], cwd=repo_root)
+    if cp.returncode != 0:
+        raise RuntimeError(
+            f"repo has no commits yet and loom couldn't create an initial one: {cp.stderr.strip()}"
+        )
+    cp = _run(["git", "update-ref", f"refs/heads/{base_branch}", cp.stdout.strip(), ""], cwd=repo_root)
+    if cp.returncode != 0:
+        raise RuntimeError(f"couldn't create base branch '{base_branch}': {cp.stderr.strip()}")
 
 
 def remove_worktree(repo_root: str, worktree_path: str, force: bool = False) -> None:
