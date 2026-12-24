@@ -46,4 +46,7 @@ def allocate(
         backend, frontend = backend_base + offset, frontend_base + offset
         if is_free(backend) and is_free(frontend):
             return Ports(offset=offset, backend=backend, frontend=frontend)
-    raise RuntimeError("No free port offset available (too many active worktrees?)")
+    raise RuntimeError(
+        f"No free port offset: all {PORT_RANGE} are held by other tasks or have a busy port. Archived chats give theirs back automatically; "
+        "otherwise archive or remove tasks you no longer use (`loom chats ls` lists them)."
+    )

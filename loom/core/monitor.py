@@ -106,6 +106,7 @@ def _sweep() -> None:
     if not sessions:
         return
     cwds = {ts.cwd for ts in sessions if ts.cwd}
+    ov = sessions_mod.overlay_all()
     by_path = {t.worktree_path: t for t in registry.list_tasks() if t.worktree_path}
     seen: set[str] = set()
     for cwd in cwds:
@@ -115,6 +116,8 @@ def _sweep() -> None:
         seen.add(task.id)
         if task.state.value in _SKIP_STATES:
             continue
+        if task.chat_id and ov.get(task.chat_id, {}).get("archived"):
+            continue  # archived = "stop": the reaper stops this stack; restarting it here (and start_task giving it a fresh port offset) is what leaked offsets (D47)
         if setuprun.is_running(task.id):
             continue  # deps still installing: its services aren't "down", they just can't start yet — and a refused start mustn't burn restart attempts
         try:
@@ -188,13 +191,15 @@ def _reap_reason(task, ov: dict, latest: dict, live_cwds: set[str], now: float) 
     """Why this task's stack should be stopped (None = leave it alone)."""
     if task.state.value != "running" and not task.services:
         return None  # nothing to stop
-    if not task.worktree_path or task.worktree_path in live_cwds:
-        return None  # an open terminal is using this worktree — the supervisor's domain
+    if not task.worktree_path:
+        return None
     la, latest_archived = latest.get(task.worktree_path, (0.0, False))
     # Linked chat archived (strict 1:1); legacy tasks fall back to the worktree's latest chat.
     archived = bool(ov.get(task.chat_id, {}).get("archived")) if task.chat_id else latest_archived
     if archived:
-        return "chat archived"
+        return "chat archived"  # even with a live session in the worktree: the supervisor skips archived chats, so nothing else would ever stop it (D47)
+    if task.worktree_path in live_cwds:
+        return None  # an open terminal is using this worktree — the supervisor's domain
     # Idle: no chat activity in the worktree and no task-record change either (updated_at is
     # stamped on every registry upsert, so a stack started before its first chat isn't "idle").
     ref = max(la, _iso_ts(task.updated_at))
@@ -215,13 +220,19 @@ def _reap_sweep() -> None:
         with contextlib.suppress(Exception):
             manager.stop_task(task.id)
             print(f"[loom reaper] {task.id}: stopped dev stack ({reason})", flush=True)
+    # The stacks stopped above (and any stopped earlier) may belong to archived chats that still hold their port offset — free them (D47).
+    with contextlib.suppress(Exception):
+        freed = manager.reclaim_archived_ports()
+        if freed:
+            print(f"[loom reaper] freed {len(freed)} port offset(s) held by archived chats", flush=True)
 
 
 def stop_for_archived_chat(chat_id: str) -> str | None:
     """Immediate, targeted reap when a chat is archived (from `PATCH /chats`): an archived
-    chat's task shouldn't keep a dev stack running. Skipped while a live terminal session
-    still uses the worktree — the periodic reaper catches it once that session goes away.
-    Returns the stopped task id, else None. Blocking — call off the event loop."""
+    chat's task keeps no dev stack. Unconditional — a live agent in the worktree (a chat that archived
+    itself, or one whose agent is slow to stop) is no reason to leave it up; that skip is what let
+    stacks outlive archives for days and re-leak port offsets (D47). Returns the stopped task id, else
+    None. Blocking — call off the event loop."""
     task = next((t for t in registry.list_tasks() if t.chat_id == chat_id), None)
     if task is None:
         # Legacy task not linked yet — match the chat's recorded cwd to a worktree.
@@ -229,8 +240,6 @@ def stop_for_archived_chat(chat_id: str) -> str | None:
         if cwd:
             task = next((t for t in registry.list_tasks() if t.worktree_path == cwd), None)
     if not task or (task.state.value != "running" and not task.services):
-        return None
-    if task.worktree_path and task.worktree_path in {ts.cwd for ts in terminals.active_sessions() if ts.cwd}:
         return None
     manager.stop_task(task.id)
     return task.id

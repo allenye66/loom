@@ -77,6 +77,30 @@ def upsert(task: Task) -> Task:
     return task
 
 
+def update_many(task_ids, fn) -> int:
+    """Apply `fn(task)` to the CURRENT record of each id, under the registry lock, and write once. `fn` returns False for "nothing to change" (then the task is
+    left alone). Unlike get_task → modify → upsert, the change is made on what is in the file *now*, not on a snapshot taken earlier — and N tasks cost one write,
+    not N rewrites of the whole registry. Returns how many tasks were changed."""
+    global _cache
+    n = 0
+    with _lock:
+        data = dict(_read())
+        for tid in task_ids:
+            raw = data.get(tid)
+            if raw is None:
+                continue
+            task = Task(**raw)
+            if fn(task) is False:
+                continue
+            task.updated_at = now_iso()
+            data[tid] = task.model_dump()
+            n += 1
+        if n:
+            _write(data)
+            _cache = None
+    return n
+
+
 def delete(task_id: str) -> None:
     global _cache
     with _lock:

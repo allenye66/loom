@@ -209,7 +209,11 @@ def start(task_id: str) -> None:
     if not task:
         console.print("[red]unknown task[/]")
         raise typer.Exit(1)
-    manager.start_task(load_repo_config(task.repo_root), task_id)
+    try:
+        manager.start_task(load_repo_config(task.repo_root), task_id)
+    except manager.ArchivedChat as e:
+        console.print(f"[red]{e}[/]")
+        raise typer.Exit(1) from e
     console.print(f"started services for {task_id}")
 
 

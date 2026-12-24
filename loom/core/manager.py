@@ -69,6 +69,7 @@ def create_task(
     wt_base = Path(cfg.worktree_base).expanduser() if cfg.worktree_base else (DEFAULT_WORKTREE_BASE / cfg.name)
     wt_path = str(wt_base / slug)
 
+    reclaim_archived_ports()
     taken = _taken_offsets()
     alloc = ports_mod.allocate(slug, cfg.ports.get("backend", 8000), cfg.ports.get("frontend", 3000), taken)
 
@@ -142,14 +143,55 @@ def _taken_offsets() -> set[int]:
     return {t.ports.offset for t in registry.list_tasks() if t.ports and t.state != TaskState.error}
 
 
+class ArchivedChat(RuntimeError):
+    """Raised when something tries to start the dev stack of a task whose chat is archived. Archiving stops the stack and frees its ports (D47); a stack started
+    anyway would be handed a fresh port offset that nothing would ever take back. The message is shown as-is."""
+
+
+def chat_archived(task: Task) -> bool:
+    return bool(task.chat_id and sessions_mod.overlay_all().get(task.chat_id, {}).get("archived"))
+
+
+def _holds_dead_offset(task: Task, ov: dict) -> bool:
+    """A task whose chat is archived and whose stack isn't up: its offset serves nothing."""
+    return bool(
+        task.ports and task.chat_id and ov.get(task.chat_id, {}).get("archived")
+        and task.state != TaskState.running and not task.services
+    )
+
+
+def reclaim_archived_ports() -> list[str]:
+    """Enforce "an archived chat holds no port offset" (D47). `release_ports` on archive is one background step, and it is not the only way an offset ends up
+    on an archived chat's task: the step is lost if loom restarts (or the stop before it fails), a stack that kept running past the archive is stopped later
+    by the reaper — which only stops it — and `start_task` hands a fresh offset to any task without one. 180 of the 300 offsets were held that way by chats
+    archived weeks ago, and creating a chat failed with "no free port offset". So it is reconciled rather than hoped for: at startup, after each reaper pass,
+    and before every allocation. A task whose stack is still up is left alone (the reaper stops it, and the next pass frees it). Returns the freed task ids."""
+    ov = sessions_mod.overlay_all()
+    ids = [t.id for t in registry.list_tasks() if _holds_dead_offset(t, ov)]
+    if not ids:
+        return []
+
+    def free(task: Task) -> bool:
+        if not _holds_dead_offset(task, ov):  # judged again on the current record — a concurrent unarchive/start keeps its offset
+            return False
+        task.ports = None
+        return True
+
+    registry.update_many(ids, free)
+    return ids
+
+
 def release_ports(task_id: str) -> Task | None:
     """Return a task's port offset to the pool (the pool is bounded — see ports.PORT_RANGE). Called when a chat is
     archived: an archived worktree's dev stack is already stopped, so it has no business holding
     an offset — otherwise dead tasks pile up and eventually starve `allocate()`. A fresh offset is
-    handed out again on unarchive / next start (see `reallocate_ports`, `start_task`)."""
+    handed out again on unarchive / next start (see `reallocate_ports`, `start_task`). Not the only line of defence:
+    `reclaim_archived_ports` repairs whatever this misses."""
     task = registry.get_task(task_id)
     if not task or not task.ports:
         return task
+    if task.services or task.state == TaskState.running:
+        return task  # its stack is still up — the offset is in use. (Releasing it anyway is how archived chats came to be handed a fresh one later, D47.)
     task.ports = None
     task.updated_at = registry.now_iso()
     return registry.upsert(task)
@@ -162,6 +204,7 @@ def reallocate_ports(cfg: RepoConfig, task_id: str) -> Task | None:
     task = registry.get_task(task_id)
     if not task or task.ports:
         return task
+    reclaim_archived_ports()
     taken = _taken_offsets()
     task.ports = ports_mod.allocate(task.id, cfg.ports.get("backend", 8000), cfg.ports.get("frontend", 3000), taken)
     task.updated_at = registry.now_iso()
@@ -223,6 +266,8 @@ def start_task(cfg: RepoConfig, task_id: str, only: set[str] | None = None) -> T
     task = registry.get_task(task_id)
     if not task:
         raise ValueError(f"unknown task '{task_id}'")
+    if chat_archived(task):
+        raise ArchivedChat(f"'{task_id}' is archived — unarchive its chat to start its dev stack (archiving stopped it and freed its ports)")
     setuprun.require_ready(task_id)  # never run servers against a half-installed tree (raises SetupRunning with the log path)
     ensure_dirs()
     # An archived task had its offset released (see `release_ports`); starting a stack needs one

@@ -268,7 +268,7 @@ def start_task(task_id: str, only: str | None = None) -> dict:
     svcs = {s for s in only.split(",") if s} if only else None
     try:
         return _view(manager.start_task(cfg, task_id, only=svcs))
-    except setuprun.SetupRunning as e:
+    except (setuprun.SetupRunning, manager.ArchivedChat) as e:
         raise HTTPException(409, str(e)) from e  # clear, with the log path — not a confusing crash-loop against half-installed deps
 
 
@@ -601,8 +601,8 @@ async def _step(sid: str, what: str, coro):
 
 async def _archive_followup(sid: str, caller: str | None, prev: asyncio.Task | None) -> None:
     """What archiving / unarchiving a chat does beyond flipping the flag — stop its agent and dev
-    stack and free its port offset (the pool is only 1..90, so dead worktrees can't squat one
-    forever); unarchiving hands a fresh offset back. Slow (stopping an agent alone takes ≥5 s), so
+    stack and free its port offset (the pool is bounded — ports.PORT_RANGE — so dead worktrees can't squat one
+    forever; `manager.reclaim_archived_ports` repairs the cases this one-shot step misses); unarchiving hands a fresh offset back. Slow (stopping an agent alone takes ≥5 s), so
     `patch_chat` runs it after replying. A chat's follow-ups run one at a time, in request order,
     and each acts on the chat's *current* state — so archive→unarchive in quick succession ends
     with the chat unarchived and holding ports, however the two interleave."""
@@ -611,17 +611,19 @@ async def _archive_followup(sid: str, caller: str | None, prev: asyncio.Task | N
     archived = bool((await run_in_threadpool(sessions.get_overlay, sid)).get("archived"))
     task = await _step(sid, "find task", run_in_threadpool(manager.task_for_chat, sid))
     if archived:
-        # Archiving also stops the chat's agent (D20): an archived chat already loses its dev
-        # stack and ports, and an idle agent left running behind it is just a stray process.
-        # The transcript stays — reopening resumes it. Never the caller's own agent.
-        if caller != sid:
-            await _step(sid, "stop agent", terminals.close_chat(sid))
-        # An archived chat's task shouldn't keep a dev stack running (see monitor.py reaper).
+        # An archived chat keeps no dev stack and no port offset (D47). Those two come FIRST and unconditionally: they are fast, they are the part that must
+        # not be lost (the agent's teardown below takes 5 s to minutes, and a loom restart in the meantime used to drop everything after it), and a live agent
+        # in the worktree — which the old order treated as a reason to leave the stack up — must not decide it. `release_ports` itself refuses while a stack
+        # is up, so a stop that failed leaves the offset for `reclaim_archived_ports` rather than releasing an offset that is still in use.
         tid = await _step(sid, "stop dev stack", run_in_threadpool(monitor.stop_for_archived_chat, sid))
         if tid:
             print(f"[loom reaper] {tid}: stopped dev stack (chat archived)", flush=True)
         if task:
             await _step(sid, "release ports", run_in_threadpool(manager.release_ports, task.id))
+        # Archiving also stops the chat's agent (D20): an idle agent left running behind an archived chat is just a stray process. The transcript stays —
+        # reopening resumes it. Never the caller's own agent (an agent archiving itself keeps its turn).
+        if caller != sid:
+            await _step(sid, "stop agent", terminals.close_chat(sid))
     elif task and not task.ports:  # explicit unarchive → give it ports again
         await _step(
             sid, "reallocate ports",
