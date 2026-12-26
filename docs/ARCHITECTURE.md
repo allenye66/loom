@@ -111,6 +111,11 @@ loom manages two things: **worktree tasks** (isolated dev/test stacks) and
 worktree via the serialize lock. Config always read from the **registered repo
 root**, never from inside the worktree (so an untracked `.loom.yaml` is fine).
 
+### Teams (D48)
+`core/teams.py` — leads and the workers that report to them. State is two overlay fields (`lead`, `reports_to`) plus a worker's `last_report` and `turn_at`; chat rows carry them (`sessions._merge`). `PATCH /chats/{id}` takes `lead` / `reports_to` (validated: no loops, ≤ 4 levels);
+`POST /spawn` takes `worker` / `report_to` / `independent`; `POST /chats/{id}/report` (`api.send_report`) types a tagged message into the lead's chat — also what a worker's `loom notify` is routed through (`inbox_api.notify`) and what the Stop-hook relay (`api.relay_stop`, called from `board_api.chat_event`) uses when a worker ended its
+turn on a question. `workspace.prompt_context` attaches `teams.note` (the worker/lead instructions) once per session. Dashboard: `chat/teamModel.ts` (pure: nesting, roll-up, report freshness), `chat/teamFold.ts` (one persisted store of which leaders' teams are folded — read by the sidebar row's eye button and the header strip), `ChatSidebar` (nested rows, per-leader button, the global workers switch), `chat/TeamStrip.tsx` (header chip + roster + fold button).
+
 ### Chat manager (read-only index + overlay)
 `sessions.build_index()` scans `~/.claude/projects/*/*.jsonl`, `~/.grok/sessions/**`
 and `~/.codex/sessions/**`, parsing only metadata (title/branch/PRs/prompts). **It never parses on a request

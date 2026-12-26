@@ -224,6 +224,10 @@ export type Chat = {
   hidden: boolean;
   mode?: 'chat' | 'terminal' | null;
   agent?: AgentId | null;
+  // Teams (D48): the lead this chat's work goes back to, whether it is marked a lead, and the newest `loom report` it sent.
+  reports_to?: string | null;
+  lead?: boolean;
+  last_report?: { at: number; status?: 'done' | 'blocked' | 'progress' | null; text: string } | null;
 };
 
 export type ChatQuery = { repo?: string; scope: string; tab: string; q?: string; starred?: boolean };

@@ -10,6 +10,7 @@ import { Spinner } from '../components/Spinner';
 import { ServiceLogsPanel, useLogsPanel } from '../components/ServiceLogsPanel';
 import { SetupStrip } from '../chat/SetupStrip';
 import { RecoveryStrip } from '../chat/RecoveryStrip';
+import { TeamChip, TeamStrip } from '../chat/TeamStrip';
 import { ArtifactsPanel } from '../artifacts/ArtifactsPanel';
 import { useChatArtifacts } from '../artifacts/artifactsApi';
 import { NotesPanel } from '../notes/NotesPanel';
@@ -1081,10 +1082,12 @@ export function TerminalView({
             {chatMeta.branch && <span className="px-2 py-0.5 rounded border border-edge text-muted">⎇ {chatMeta.branch}</span>}
             <PrBadges sid={resume} prs={chatMeta.prs ?? []} repo={chatMeta.pr_repo} />
             <BoardChip chatId={resume} />
+            <TeamChip chatId={resume} />
           </div>
         )}
 
         {resume && <RecoveryStrip chatId={resume} />}
+        {resume && <TeamStrip chatId={resume} />}
 
         {task && (
           <SetupStrip

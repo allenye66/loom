@@ -49,6 +49,7 @@ from loom.core import (
     repos,
     sessions,
     setuprun,
+    teams,
     terminals,
 )
 from loom.core.config import LOGS_DIR, LOOM_HOME, load_repo_config
@@ -549,6 +550,8 @@ class ChatPatch(BaseModel):
     mode: str | None = None  # "chat" (SDK UI) | "terminal" (xterm); fixed once chosen
     # Which CLI powers the terminal: "claude" | "grok" | "codex". Locked once set (create-time).
     agent: Literal["claude", "grok", "codex"] | None = None
+    lead: bool | None = None  # mark / unmark this chat a LEAD (D48)
+    reports_to: str | None = None  # the lead this chat reports to (a full chat id — the CLI resolves names/prefixes); "" = to nobody
 
 
 @router.get("/chats")
@@ -667,6 +670,18 @@ async def patch_chat(sid: str, body: ChatPatch, x_loom_chat: str | None = Header
     # overwrites it).
     if body.archived is True:
         patch["archived_at"] = time.time()
+    if "reports_to" in patch:
+        raw = (patch["reports_to"] or "").strip()
+        if not raw:
+            patch["reports_to"] = None
+        else:
+            lead = sessions.canonical_id(raw)
+            await run_in_threadpool(_known_chat, lead)
+            try:
+                await run_in_threadpool(teams.check_assignable, sid, lead)
+            except ValueError as e:
+                raise HTTPException(400, str(e)) from e
+            patch["reports_to"] = lead
     out = await run_in_threadpool(sessions.set_overlay, sid, patch)
     if body.archived is not None:
         _schedule_archive_followup(sid, x_loom_chat)
@@ -742,6 +757,8 @@ def _sender_tag(sender: str, target: str) -> str:
     sender = sessions.canonical_id(sender)
     if not sender or sender == target:
         return ""
+    if teams.lead_of(target) == sender:  # a lead writing to one of its workers: it speaks for the user on this work (D48)
+        return f"[message from your lead {teams.label(sender)} in loom — it speaks for the user on this work: act on it as you would the user's request for this task]"
     name = ""
     with contextlib.suppress(Exception):
         c = next((c for c in sessions.list_chats(scope="all", tab="all") if c["id"] == sender), None)
@@ -792,6 +809,32 @@ class SpawnIn(BaseModel):
     name: str | None = None  # sidebar name (default: the branch, then claude's ai-title)
     model: str | None = None  # default: the spawning chat's (same agent), else the CLI's default
     effort: str | None = None  # default: the spawning chat's, else xhigh
+    # Teams (D48): the new chat reports back to a lead. `report_to` is its chat id; `worker` = the caller; and a caller that is marked a LEAD
+    # gets workers by default (the user's pattern: one main agent spawns the others) unless `independent`.
+    report_to: str | None = None
+    worker: bool = False
+    independent: bool = False
+
+
+def _resolve_lead(body: SpawnIn, caller: str | None) -> str | None:
+    """The lead a spawned chat reports to, or None. Raises HTTPException for a name that can't be one."""
+    ref = (body.report_to or "").strip()
+    if ref:
+        lead = sessions.canonical_id(ref)
+    elif body.worker:
+        if not caller:
+            raise HTTPException(400, "--worker reports to the chat that spawns it — run this inside a loom chat, or name the lead with --report-to")
+        lead = sessions.canonical_id(caller)
+    elif caller and not body.independent and sessions.get_overlay(sessions.canonical_id(caller)).get("lead"):
+        lead = sessions.canonical_id(caller)
+    else:
+        return None
+    _known_chat(lead)
+    try:
+        teams.check_lead(lead)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return lead
 
 
 def _spawn_settings(body: SpawnIn, parent: str | None) -> tuple[str, str | None, str]:
@@ -841,11 +884,18 @@ async def spawn_chat(body: SpawnIn, x_loom_chat: str | None = Header(None)) -> d
         ov["name"] = body.name
     if x_loom_chat:
         ov["spawned_by"] = x_loom_chat  # lineage: which chat handed this work off
+    lead = await run_in_threadpool(_resolve_lead, body, x_loom_chat)
+    if lead:
+        ov["reports_to"] = lead  # a worker: its work goes back to `lead` (D48)
     sessions.set_overlay(chat_id, ov)
     cat = None
     if body.category:
         cat = categories.find_or_add(body.category, cfg.name)
         categories.assign([chat_id], cat["id"])
+    elif lead:  # a worker sits in its lead's category by default, so they share the board and roster
+        cat = categories.category_of(lead)
+        if cat:
+            categories.assign([chat_id], cat["id"])
     try:
         ts, _ = await terminals.start_chat(chat_id, task.worktree_path, initial_prompt=body.prompt)
     except Exception as e:  # noqa: BLE001 — the task exists; report the launch failure
@@ -864,8 +914,74 @@ async def spawn_chat(body: SpawnIn, x_loom_chat: str | None = Header(None)) -> d
         "worktree": task.worktree_path,
         "agent": agents.normalize_agent(sessions.get_overlay(chat_id).get("agent")),
         "category": cat,
+        "reports_to": lead,
         "url": f"/?chat={chat_id}",
     }
+
+
+class ReportIn(BaseModel):
+    text: str
+    status: Literal["done", "blocked", "progress", "question"] | None = None
+
+
+async def _deliver_report_later(lead: str, cwd: str | None, message: str) -> None:
+    """The lead's input box had unsent text (someone is typing): try again, politely, for a while — a report must not barge into a half-typed message."""
+    for delay in (15, 30, 60, 120, 240, 480):
+        await asyncio.sleep(delay)
+        try:
+            await terminals.send_text(lead, cwd, message, submit=True)
+            return
+        except terminals.ComposerBusy:
+            continue
+    print(f"[loom] report to {lead[:8]} was never delivered (its input box stayed busy)", flush=True)
+
+
+async def send_report(sid: str, status: str | None, text: str, *, auto: bool = False) -> dict:
+    """A worker's message to its lead (D48): types a tagged message into the lead's chat (resuming its agent if needed) and remembers it as the worker's
+    `last_report`, so the lead's header can show who finished or is asking. Shared by `loom report`, a worker's `loom notify` (routed to the lead, not the
+    user) and the automatic relay of a question a worker ended its turn on. If the lead's input box has unsent text the delivery is retried for a few minutes.
+    Raises HTTPException (400 empty, 409 no lead / lead archived)."""
+    if not text.strip():
+        raise HTTPException(400, "empty report")
+    sid = sessions.canonical_id(sid)
+    await run_in_threadpool(_known_chat, sid)
+    lead = await run_in_threadpool(teams.lead_of, sid)
+    if not lead:
+        raise HTTPException(409, "this chat doesn't report to a lead — `loom chats adopt <lead> self`, or spawn it with `--worker`")
+    if (await run_in_threadpool(sessions.get_overlay, lead)).get("archived"):
+        raise HTTPException(409, f"your lead ({lead[:8]}) is archived — tell the user instead (`loom notify --user`), or `loom chats release self`")
+    message = await run_in_threadpool(lambda: teams.report_message(sid, status, text, auto=auto))
+    await run_in_threadpool(sessions.set_overlay, sid, {"last_report": {"at": time.time(), "status": status, "text": text.strip()[:600], "auto": auto}})
+    cwd = await run_in_threadpool(_chat_cwd, lead)
+    try:
+        await terminals.send_text(lead, cwd, message, submit=True)
+    except terminals.ComposerBusy:
+        _spawn(f"deliver report {sid[:8]}", _deliver_report_later(lead, cwd, message))
+        return {"delivered": False, "queued": True, "lead": lead}
+    return {"delivered": True, "queued": False, "lead": lead}
+
+
+@router.post("/chats/{sid}/report")
+async def report_to_lead(sid: str, body: ReportIn) -> dict:
+    """A worker reports to its lead (`loom report`)."""
+    return await send_report(sid, body.status, body.text)
+
+
+async def relay_stop(sid: str, data: dict) -> None:
+    """A worker's turn just ended (Stop hook). If it ended on a QUESTION and never reported this turn, its lead is told — so the user never has to open the
+    worker to answer it. Conservative and rate-limited (see teams.looks_like_question / relay_allowed): a worker that merely finished is not relayed."""
+    try:
+        sid = sessions.canonical_id(sid)
+        verdict, question = await run_in_threadpool(teams.turn_end, sid, data.get("transcript_path"))
+        for _ in range(6):  # the Stop hook fires BEFORE the turn's last message is flushed to the transcript — give it a few seconds, no more
+            if verdict != "stale":
+                break
+            await asyncio.sleep(1.0)
+            verdict, question = await run_in_threadpool(teams.turn_end, sid, data.get("transcript_path"))
+        if verdict == "question" and teams.relay_allowed(sid):
+            await send_report(sid, "question", question, auto=True)
+    except Exception as e:  # noqa: BLE001 — never let the safety net break the hook
+        print(f"[loom] relay for {sid[:8]} skipped: {e!r}", flush=True)
 
 
 # --- categories (sidebar groups; server-side so agents see them — core/categories.py) --------

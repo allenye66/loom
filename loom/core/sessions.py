@@ -1106,6 +1106,9 @@ def _merge(s: dict, resolve=None) -> dict:
         "mode": ov.get("mode"),  # "chat" | "terminal" | None (not yet chosen)
         "opened": bool(ov.get("opened_at")),  # loom ever attached a terminal to this chat
         "spawned_by": ov.get("spawned_by"),  # the chat that handed this one off (`loom chats spawn`)
+        "reports_to": ov.get("reports_to") or None,  # the LEAD this chat's work goes back to (D48; explicit — not inferred from spawned_by)
+        "lead": bool(ov.get("lead")),  # marked a lead (a chat with workers is one too — the consumer counts `reports_to`)
+        "last_report": ov.get("last_report"),  # {at, status, text}: the newest `loom report` this chat sent its lead
     }
 
 

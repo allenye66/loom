@@ -15,14 +15,15 @@ from fastapi import APIRouter, HTTPException
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
-from loom.core import categories, inbox, sessions, terminals
-from loom.server.api import _chat_cwd, _known_chat
+from loom.core import categories, inbox, sessions, teams, terminals
+from loom.server.api import _chat_cwd, _known_chat, send_report
 
 router = APIRouter()
 
 
 class NotifyIn(BaseModel):
     text: str
+    user: bool = False  # a worker's notify goes to its LEAD; True = the user's inbox anyway (D48)
 
 
 class ReplyIn(BaseModel):
@@ -60,6 +61,11 @@ async def notify(sid: str, body: NotifyIn) -> dict:
     """An agent pushes a notification: it needs the user's decision/approval/information."""
     sid = sessions.canonical_id(sid)
     await run_in_threadpool(_known_chat, sid)
+    lead = None if body.user else await run_in_threadpool(teams.lead_of, sid)
+    if lead and not (await run_in_threadpool(sessions.get_overlay, lead)).get("archived"):
+        # A worker's question is its lead's to answer (or to escalate): the user talks to the lead, not to every worker (D48).
+        out = await send_report(sid, "question", body.text)
+        return {"id": None, "created": False, "routed_to_lead": lead, "delivered": out["delivered"], "queued": out["queued"]}
     try:
         item, created = await run_in_threadpool(inbox.push, sid, body.text)
     except inbox.TooMany as e:

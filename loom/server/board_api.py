@@ -30,10 +30,10 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel
 
-from loom.core import board, categories, events, inbox, radar, recovery, terminals, workspace
+from loom.core import board, categories, events, inbox, radar, recovery, teams, terminals, workspace
 from loom.core.mentions import mention_tokens, resolve_token
 from loom.server.inbox_api import _enrich
-from loom.server.api import _chat_cwd
+from loom.server.api import _chat_cwd, relay_stop
 
 _bg: set[asyncio.Task] = set()  # fire-and-forget tasks (a bare create_task can be garbage-collected mid-flight)
 
@@ -278,6 +278,8 @@ async def prompt_context(sid: str, request: Request) -> str:
         await run_in_threadpool(events.record, sid, "UserPromptSubmit", session_id)
     with contextlib.suppress(Exception):
         recovery.on_prompt(sid, prompt)  # the user (or a peer) is talking to the chat: stop retrying an API error in it
+    with contextlib.suppress(Exception):
+        teams.on_prompt(sid)  # a worker's new turn starts now (D48): lets the Stop tell whether it reported during it
     try:
         return await run_in_threadpool(lambda: workspace.prompt_context(sid, prompt, session_id=session_id))
     except Exception:  # noqa: BLE001
@@ -295,6 +297,9 @@ async def chat_event(sid: str, request: Request) -> str:
         if name in ("Stop", "StopFailure"):
             _bg.add(t := asyncio.create_task(recovery.on_event(sid, name, data)))  # off the hook's request: its curl has a 2 s timeout
             t.add_done_callback(_bg.discard)
+        if name == "Stop":
+            _bg.add(t2 := asyncio.create_task(relay_stop(sid, data)))  # a worker that ended its turn on a question: tell its lead (D48)
+            t2.add_done_callback(_bg.discard)
     return ""
 
 

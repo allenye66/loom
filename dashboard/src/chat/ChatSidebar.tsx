@@ -42,6 +42,8 @@ import { AgentIcon } from '../components/AgentIcon';
 import { Spinner } from '../components/Spinner';
 import { setupBad, setupBusy } from './SetupStrip';
 import { recoveryChip } from './RecoveryStrip';
+import { buildTeams, descendants, flattenTeams, HIDE_WORKERS_KEY, reportState, rollup, rollupText, type Liveness } from './teamModel';
+import { revealOnly, toggleTeamFold, useTeamFold } from './teamFold';
 import { toast, toastAction } from '../ui/toast';
 import { EyeIcon, EyeOffIcon, PencilIcon } from '../ui/icons';
 
@@ -558,6 +560,10 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
     mode?: 'chat' | 'terminal' | null;
     agent?: AgentId | null;
     muted?: boolean;
+    reportsTo?: string | null; // the lead this chat reports to (D48)
+    lead?: boolean;
+    lastReport?: Chat['last_report'];
+    lastActive?: number;
   };
   const rows: Row[] = taskChats.map((c) => ({
     id: c.id,
@@ -568,6 +574,10 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
     mode: c.mode,
     agent: c.agent,
     muted: c.muted,
+    reportsTo: c.reports_to,
+    lead: c.lead,
+    lastReport: c.last_report,
+    lastActive: c.last_active,
   }));
 
   // The open chat's header title follows its sidebar row — so a rename (here, in the header, or
@@ -703,8 +713,50 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
     }
     endChatDrag();
   };
+  // --- teams (D48): workers nest under the lead they report to -----------------------------------------------------------------
+  // A search shows its matches flat (a worker must not hide behind a collapsed lead). Workers whose lead isn't in this list stay ordinary rows.
+  const [hideWorkers, setHideWorkersState] = useState(() => localStorage.getItem(HIDE_WORKERS_KEY) === '1');
+  const collapsedTeams = useTeamFold(); // which leaders' direct reports are folded — shared with the open chat's header (teamFold.ts)
+  const toggleHideWorkers = () =>
+    setHideWorkersState((v) => {
+      try {
+        localStorage.setItem(HIDE_WORKERS_KEY, v ? '0' : '1');
+      } catch {
+        /* private mode */
+      }
+      return !v;
+    });
+  // One leader's button: fold / unfold its direct reports. While the global "hide workers" switch is on it reveals JUST this team (the switch goes off, every other leader folds).
+  const toggleTeam = (id: string) => {
+    if (hideWorkers) {
+      try {
+        localStorage.setItem(HIDE_WORKERS_KEY, '0');
+      } catch {
+        /* private mode */
+      }
+      setHideWorkersState(false);
+      revealOnly(id, teams.leads);
+      return;
+    }
+    toggleTeamFold(id);
+  };
+  const teamsOn = !q;
+  const teams = buildTeams(teamsOn ? orderedRows : []);
+  const rowById = new Map(orderedRows.map((r) => [r.id, r]));
+  const teamOpts = { hideWorkers, collapsed: collapsedTeams };
+  const liveOf = (id: string): Liveness => {
+    const t = termById.get(id);
+    if (!t) return 'stopped';
+    if (t.idle_sec < WORKING_WITHIN_S) return 'working';
+    return t.needs && id !== activeSid ? 'needs' : 'idle';
+  };
+  const rollupOf = (id: string) => rollup(id, teams, rowById, liveOf);
+  // The rows to draw for one list (a category group's top-level rows, or the whole ungrouped list), each with its nesting depth.
+  const flatOf = (starts?: Row[]) =>
+    teamsOn ? flattenTeams(orderedRows, teams, teamOpts, starts) : (starts ?? orderedRows).map((row) => ({ row, depth: 0 }));
+  const groupStarts = (gid: string | null) => orderedRows.filter((r) => catOf(r.id) === gid && !(teamsOn && teams.nested.has(r.id)));
   // Rows top to bottom as shown (group by group when grouped), so a multi-chat drag keeps its on-screen order.
-  const visibleRows = grouped ? groups.flatMap((g) => orderedRows.filter((r) => catOf(r.id) === g.id)) : orderedRows;
+  const visibleRows = (grouped ? groups.flatMap((g) => flatOf(groupStarts(g.id))) : flatOf()).map((x) => x.row);
   // A selection only makes sense for the list it was made in.
   useEffect(clearSelected, [tab, q, project?.name]);
   useEffect(() => {
@@ -869,12 +921,26 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
 
   // One chat row. `catId` is the group it's rendered in (undefined in the ungrouped list):
   // dropping another chat on it reorders AND files the dragged chat into this row's group.
-  const renderRow = (r: Row, catId?: string | null) => {
+  const renderRow = (r: Row, catId?: string | null, depth = 0) => {
     const t = termById.get(r.id); // live terminal activity (undefined = not running this loom session)
+    const isLead = teamsOn && (r.lead || teams.leads.has(r.id));
+    const directN = teams.workers.get(r.id)?.length ?? 0; // direct reports shown in this list
+    const hasWorkers = teamsOn && directN > 0;
+    const ru = hasWorkers ? rollupOf(r.id) : null;
+    const folded = hideWorkers || collapsedTeams.has(r.id);
+    const rep = r.reportsTo ? reportState(r) : null; // a worker's fresh report says more than "idle at the prompt"
     const working = t != null && t.idle_sec < WORKING_WITHIN_S; // recent output → agent is working
     const needs = t != null && t.needs && !working && r.id !== activeSid; // hook flagged a wait, quiet, not the chat you're viewing
     const draft = !!t?.draft && r.id !== activeSid; // unsent text left in this chat's input box (you're not in it now)
     const tk = r.cwd ? taskByCwd.get(r.cwd) : undefined; // its worktree's task — for the setup chip
+    // Rows in a team stay quiet (D48): a leader is dot + name + ⚑ + its fold button, a worker is dot + name. No state words, no agent icon — the dot already says
+    // working / waiting, the leader's button turns amber when a report is blocked or asking, and the detail is in tooltips and the leader's own header.
+    const quiet = hasWorkers || depth > 0;
+    const stateTip = working ? 'working' : needs ? (depth > 0 ? 'stopped at its prompt — its lead is told if it asked something; no need to answer it yourself' : 'waiting on you') : '';
+    const workerTip =
+      depth > 0
+        ? [rep === 'done' ? `reported done: ${r.lastReport?.text}` : rep === 'blocked' ? `asking / blocked: ${r.lastReport?.text}` : stateTip].filter(Boolean).join(' ')
+        : '';
     return (
       <div
         key={r.id}
@@ -929,6 +995,9 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
             agent: r.agent ?? undefined,
           });
         }}
+        style={depth ? { paddingLeft: 12 + depth * 14 } : undefined}
+        data-testid={`chat-row-${r.id}`}
+        data-depth={depth}
         className={`group relative w-full text-left px-3 py-2 flex items-center gap-2 border-l-2 ${
           q ? 'cursor-pointer' : 'cursor-grab active:cursor-grabbing'
         } ${
@@ -943,7 +1012,7 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
         {dragOverRow === r.id && (
           <span className="pointer-events-none absolute inset-x-1 -top-px h-0.5 rounded-full bg-accent shadow-[0_0_4px_var(--color-accent)] z-10" />
         )}
-        <span className={`inline-block w-2 h-2 rounded-full shrink-0 ${working ? 'bg-accent animate-pulse' : needs ? 'bg-ok' : 'bg-muted/40'}`} />
+        <span title={quiet ? stateTip || undefined : undefined} className={`inline-block w-2 h-2 rounded-full shrink-0 ${working ? 'bg-accent animate-pulse' : needs && !r.reportsTo ? 'bg-ok' : 'bg-muted/40'}`} />
         {renamingChat === r.id ? (
           <InlineRename
             value={r.title}
@@ -954,11 +1023,37 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
         ) : (
           <span
             onDoubleClick={(e) => { if (!e.shiftKey) setRenamingChat(r.id); }}
-            title={q ? 'double-click to rename' : 'double-click to rename · shift-click to select several, then drag to move them together'}
-            className="text-xs text-ink truncate flex-1"
+            title={`${workerTip ? workerTip + ' · ' : ''}${q ? 'double-click to rename' : 'double-click to rename · shift-click to select several, then drag to move them together'}`}
+            className="text-xs text-ink truncate flex-1 min-w-[3.5rem]"
           >
             {r.title}
           </span>
+        )}
+        {isLead && (
+          <span title="lead — the user talks to it; the chats that report to it (its direct reports) nest under it" data-testid="lead-badge" className="text-[10px] text-accent shrink-0 leading-none">
+            ⚑
+          </span>
+        )}
+        {hasWorkers && (
+          <button
+            onClick={(e) => { e.stopPropagation(); toggleTeam(r.id); }}
+            data-testid="team-fold"
+            data-folded={folded ? '1' : '0'}
+            title={
+              (hideWorkers
+                ? `direct reports are hidden everywhere (the “workers” switch at the top) — click to show just this lead’s ${directN}`
+                : folded
+                  ? `show the ${directN === 1 ? '1 chat that reports' : `${directN} chats that report`} to this lead`
+                  : `hide the ${directN === 1 ? '1 chat that reports' : `${directN} chats that report`} to this lead`) +
+              (ru ? `\nteam: ${rollupText(ru)}${ru.blocked ? ' — someone is blocked or asking (your lead is told; open it for the detail)' : ''}` : '')
+            }
+            className={`shrink-0 inline-flex items-center gap-0.5 text-[10px] mono leading-none px-1 py-0.5 rounded border ${
+              ru?.blocked ? 'border-warn/60 text-warn' : folded ? 'border-accent/50 text-accent' : 'border-edge text-muted hover:text-ink'
+            }`}
+          >
+            {folded ? <EyeOffIcon size={10} /> : <EyeIcon size={10} />}
+            {directN}
+          </button>
         )}
         {draft && (
           <span
@@ -968,7 +1063,7 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
             <PencilIcon size={11} />
           </span>
         )}
-        {r.agent && (
+        {r.agent && !quiet && (
           <span title={`${r.agent} session`} className="text-muted shrink-0 opacity-80 inline-flex items-center">
             <AgentIcon agent={r.agent} />
           </span>
@@ -994,9 +1089,9 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
             setup {tk?.setup?.status === 'timeout' ? 'timed out' : tk?.setup?.status}
           </span>
         )}
-        {working && <span title="agent is working (recent output)" className="text-[9px] mono text-accent shrink-0 animate-pulse">working</span>}
-        {needs && <span title={r.muted ? 'waiting on you (muted — no notification)' : 'idle — agent may be waiting on you'} className={`text-[9px] mono text-ok shrink-0 ${r.muted ? 'opacity-40' : ''}`}>needs you</span>}
-        {r.mode === 'terminal' && !working && !needs && <span title="terminal chat (real agent TUI)" className="text-[9px] mono text-accent shrink-0">❯</span>}
+        {!quiet && working && <span title="agent is working (recent output)" className="text-[9px] mono text-accent shrink-0 animate-pulse">working</span>}
+        {!quiet && needs && <span title={r.muted ? 'waiting on you (muted — no notification)' : 'idle — agent may be waiting on you'} className={`text-[9px] mono text-ok shrink-0 ${r.muted ? 'opacity-40' : ''}`}>needs you</span>}
+        {!quiet && r.mode === 'terminal' && !working && !needs && <span title="terminal chat (real agent TUI)" className="text-[9px] mono text-accent shrink-0">❯</span>}
         {/* Open this chat as a terminal (resumes the same transcript in the real claude TUI). */}
         {r.mode !== 'terminal' && (
           <button
@@ -1280,6 +1375,19 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
           ))}
         </div>
         <span className="text-[10px] text-muted mono">{rows.length}</span>
+        {teamsOn && teams.nested.size > 0 && (
+          <button
+            onClick={toggleHideWorkers}
+            data-testid="hide-workers"
+            title={hideWorkers
+              ? 'worker chats are hidden — each lead still shows its team’s status. Click to show them again.'
+              : 'hide worker chats (the ones that report to a lead): only leads and ordinary chats stay listed; a lead’s chip still shows who is working or needs you'}
+            className={`ml-auto shrink-0 whitespace-nowrap inline-flex items-center gap-1 text-[10px] mono px-1.5 py-0.5 rounded border ${hideWorkers ? 'border-accent/50 text-accent' : 'border-edge text-muted hover:text-ink'}`}
+          >
+            {hideWorkers ? <EyeOffIcon size={11} /> : <EyeIcon size={11} />}
+            {hideWorkers ? `${teams.nested.size} hidden` : 'workers'}
+          </button>
+        )}
         {selected.size > 0 && (
           <button
             onClick={clearSelected}
@@ -1327,13 +1435,13 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
       )}
 
       {/* Ungrouped list — no categories yet, or while searching. */}
-      {!grouped && orderedRows.map((r) => renderRow(r))}
+      {!grouped && flatOf().map(({ row, depth }) => renderRow(row, undefined, depth))}
 
       {/* Grouped by category, in the order the groups were dragged into. Drop a chat on a group
           (or a row within it) to file it there; drop a dragged group header to move that group. */}
       {grouped &&
         groups.map((g) => {
-          const groupRows = orderedRows.filter((r) => catOf(r.id) === g.id);
+          const groupRows = groupStarts(g.id); // top-level rows; workers nest under their lead, wherever the lead's category is
           if (g.id === null && groupRows.length === 0) return null; // hide an empty Uncategorized bucket
           const isColl = collapsed.has(g.key);
           return (
@@ -1367,8 +1475,8 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
                   } h-0.5 rounded-full bg-accent shadow-[0_0_4px_var(--color-accent)] z-10`}
                 />
               )}
-              {renderGroupHeader({ ...g, count: groupRows.length }, isColl)}
-              {!isColl && groupRows.map((r) => renderRow(r, g.id))}
+              {renderGroupHeader({ ...g, count: groupRows.length + (teamsOn ? groupRows.reduce((n, r) => n + descendants(r.id, teams).length, 0) : 0) }, isColl)}
+              {!isColl && flatOf(groupRows).map(({ row, depth }) => renderRow(row, g.id, depth))}
               {!isColl && groupRows.length === 0 && (
                 <div
                   onDragOver={() => setDragOverRow(null)}

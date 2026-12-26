@@ -100,6 +100,13 @@ class _World:
 
     def __init__(self) -> None:
         self.chats: list[dict] = _api("GET", "/chats", params={"scope": "all", "tab": "all"})["chats"]
+        self.workers: dict[str, list[dict]] = {}  # lead id → the chats that report to it (D48)
+        for c in self.chats:
+            if c.get("reports_to") and not c.get("deleted"):
+                self.workers.setdefault(c["reports_to"], []).append(c)
+        for c in self.chats:
+            if c["id"] in self.workers:
+                c["_workers"] = [x["id"] for x in self.workers[c["id"]]]
         self.cats: dict = _api("GET", "/categories")
         self.terms = {t["chat_id"]: t for t in _api("GET", "/terminals", params={"detached": "true"})["terminals"]}
         self._by_id = {c["id"]: c for c in self.chats}
@@ -207,6 +214,11 @@ def _table(headers: list[str], rows: list[list[str]], *, last_wide: bool = True)
         print(fmt(r))
 
 
+def _is_lead(c: dict) -> bool:
+    """Marked a lead, or has workers (the rows carry `reports_to`, so a lead's team is the rows pointing at it)."""
+    return bool(c.get("lead")) or bool(c.get("_workers"))
+
+
 def _row_json(w: _World, c: dict) -> dict:
     return {
         "id": c["id"],
@@ -227,6 +239,8 @@ def _row_json(w: _World, c: dict) -> dict:
         "first_prompt": _clip(c.get("first_prompt"), 300) or None,
         "last_prompt": _clip(c.get("preview"), 300) or None,
         "spawned_by": c.get("spawned_by"),
+        "reports_to": c.get("reports_to"),
+        "lead": _is_lead(c),
         "url": f"{_base()}/?chat={c['id']}",
     }
 
@@ -351,6 +365,17 @@ def _model_line(s: dict) -> str:
     return out + (f"  (pinned: {', '.join(pins)})" if pins else "")
 
 
+def _team_line(w: _World, c: dict) -> str:
+    lead = w.get(c.get("reports_to") or "") if c.get("reports_to") else None
+    kids = w.workers.get(c["id"], [])
+    bits = []
+    if c.get("reports_to"):
+        bits.append("reports to " + (f"{_title(lead)} ({lead['id'][:8]})" if lead else c["reports_to"][:8]))
+    if kids or c.get("lead"):
+        bits.append(f"LEAD of {len(kids)} worker{'s' if len(kids) != 1 else ''}" if kids else "LEAD (no workers yet)")
+    return " · ".join(bits) + (" — `loom team`" if bits else "")
+
+
 def _print_meta(w: _World, c: dict) -> None:
     sid = c["id"]
     t = w.terms.get(sid) or {}
@@ -372,8 +397,11 @@ def _print_meta(w: _World, c: dict) -> None:
         ("last", _ago(c.get("last_active"))),
         ("prs", " ".join(f"#{p}" for p in (c.get("prs") or [])) or "-"),
         ("spawned by", c.get("spawned_by") or "-"),
-        ("url", f"{_base()}/?chat={sid}"),
     ]
+    team = _team_line(w, c)
+    if team:
+        lines.append(("team", team))
+    lines.append(("url", f"{_base()}/?chat={sid}"))
     for k, v in lines:
         print(f"{k:<11} {v}")
 
@@ -636,6 +664,9 @@ def chats_spawn(
     agent: str = typer.Option(None, "--agent", "-a", help="claude | grok | codex (default: this chat's, else claude)"),
     model: str = typer.Option(None, "--model", "-m", help="e.g. opus, sonnet, fable (default: this chat's, else the CLI's)"),
     effort: str = typer.Option(None, "--effort", "-e", help="low | medium | high | xhigh | max (default: this chat's, else xhigh)"),
+    worker: bool = typer.Option(False, "--worker", "-w", help="the new chat reports back to THIS chat (automatic when this chat is a lead — `loom lead`)"),
+    report_to: str = typer.Option(None, "--report-to", help="the new chat reports to this chat (id / name) instead"),
+    independent: bool = typer.Option(False, "--independent", help="a lead's spawn that does NOT report back (a hand-off)"),
     open_browser: bool = typer.Option(False, "--open", help="open the new chat in the browser"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -655,6 +686,8 @@ def chats_spawn(
     body = {
         "repo": proj, "branch": branch, "base_branch": base, "prompt": text, "category": category, "name": name,
         "agent": agent or os.environ.get("LOOM_AGENT") or None, "model": model, "effort": effort,
+        "worker": worker, "independent": independent,
+        "report_to": w.resolve(report_to)["id"] if report_to else None,
     }
     r = _api("POST", "/spawn", body=body, timeout=180)
     url = f"{_base()}/?chat={r['chat_id']}"
@@ -665,6 +698,9 @@ def chats_spawn(
         how = r["agent"] if "effort" not in r else f"{r['agent']} · {r.get('model') or 'default model'} · effort {r['effort']}"
         print(f"spawned {r['chat_id']}  ({how}, project {r['repo']}" + (f", category {cat}" if cat else "") + ")")
         print(f"  branch    {r['branch']}")
+        if r.get("reports_to"):
+            lead = w.get(r["reports_to"])
+            print(f"  reports to {_title(lead) if lead else r['reports_to'][:8]} — it will `loom report` back")
         print(f"  worktree  {r['worktree']}")
         print(f"  open      {url}")
         if r.get("waiting_on"):
@@ -839,11 +875,128 @@ def chats_open(ref: str = typer.Argument(...)) -> None:
     print(url)
 
 
+# --- teams (D48): leads and the workers that report to them -----------------------------------------------------------------------------
+@chats_app.command("adopt")
+def chats_adopt(
+    lead: str = typer.Argument(..., help="the lead (chat id / name; `self` = this chat)"),
+    workers: list[str] = typer.Argument(..., help="chats that should report to it"),
+    dry_run: bool = typer.Option(False, "--dry-run", "-n"),
+) -> None:
+    """Make existing chats report to a lead (they nest under it in the sidebar; `loom report` goes to it)."""
+    w = _World()
+    lead_row = w.resolve(lead)
+    for c in _confirm_targets(w, workers):
+        if dry_run:
+            print(f"would make {c['id'][:8]} report to {lead_row['id'][:8]}  {_title(c)}")
+            continue
+        _api("PATCH", f"/chats/{c['id']}", body={"reports_to": lead_row["id"]})
+        print(f"{c['id'][:8]}  {_title(c)}  → reports to {_title(lead_row)} ({lead_row['id'][:8]})")
+
+
+@chats_app.command("release")
+def chats_release(
+    refs: list[str] = typer.Argument(..., help="chats that should stop reporting to a lead"),
+    dry_run: bool = typer.Option(False, "--dry-run", "-n"),
+) -> None:
+    """Take chats off their lead's team (they go back to being ordinary chats)."""
+    _bulk_patch(refs, {"reports_to": ""}, "release", dry_run)
+
+
+def lead_cmd(
+    ref: str = typer.Argument(None, help="chat (default: this one)"),
+    off: bool = typer.Option(False, "--off", help="no longer a lead"),
+) -> None:
+    """Mark this chat a LEAD (manager): the user talks to it, and chats it spawns report back to it.
+
+    In the dashboard a lead is badged, its workers nest under it (and can be hidden), and its header lists the team. Spawn workers with
+    `loom chats spawn --branch B --prompt P` (they report to you automatically once you are a lead); they send results with `loom report`."""
+    w = _World()
+    c = w.resolve(ref or "self")
+    _api("PATCH", f"/chats/{c['id']}", body={"lead": not off})
+    print(f"{c['id'][:8]}  {_title(c)}  " + ("is no longer marked a lead" if off else "is a LEAD — chats you spawn now report back to you (`--independent` for one that shouldn't)"))
+
+
+def report_cmd(
+    text: str = typer.Argument(None, help="what you did / found / need (`-` = stdin)"),
+    file: str = typer.Option(None, "--file", "-f", help="read it from a file"),
+    status: str = typer.Option(None, "--status", "-s", help="done | blocked | progress | question"),
+) -> None:
+    """A WORKER reports to its lead: types a tagged message into the lead's chat (waking it if idle).
+
+    Make it self-contained — the lead hasn't seen your work. Use `--status done` when you are finished, `--status blocked` when you can't continue.
+    To ask the USER something, use `loom notify` instead."""
+    sid = _self_id() or _die("`loom report` only works inside a loom chat (LOOM_CHAT_ID is unset)")
+    body = _read_text(text, file, "report") or _die("nothing to report — pass the text, `-` for stdin, or --file")
+    if status and status not in ("done", "blocked", "progress", "question"):
+        _die("--status is one of: done, blocked, progress, question")
+    r = _api("POST", f"/chats/{sid}/report", body={"text": body, "status": status})
+    w = _World()
+    lead = w.get(r["lead"])
+    who = f"{_title(lead)} ({r['lead'][:8]})" if lead else r["lead"][:8]
+    if r.get("delivered"):
+        print(f"reported to {who}")
+    else:
+        print(f"queued for {who} — someone is typing in its input box; it is delivered as soon as that clears (retried for several minutes)")
+
+
+def team_cmd(
+    ref: str = typer.Argument(None, help="a lead or a worker (default: this chat)"),
+    say: str = typer.Option(None, "--say", help="LEAD: type this message into every active worker's chat — how the user's instructions reach the team"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """A team: a lead and its workers, with what each is doing. From a worker: its lead and the others.
+
+    `--say "<text>"` (as the lead) tells every active worker at once — what the user told you about the work applies to them too; they will not hear it otherwise."""
+    w = _World()
+    c = w.resolve(ref or "self")
+    if say is not None:
+        if not say.strip():
+            _die("nothing to say")
+        kids = [k for k in w.workers.get(c["id"], []) if not k.get("archived") and not k.get("deleted")]
+        if not kids:
+            _die("no active workers to tell — spawn some with `loom chats spawn --worker …`, or `loom chats adopt`")
+        failed = 0
+        for k in kids:
+            try:
+                _api("POST", f"/chats/{k['id']}/send", body={"text": say, "submit": True, "force": False}, timeout=90)
+                print(f"told {k['id'][:8]}  {_title(k)}")
+            except (typer.Exit, SystemExit):
+                failed += 1  # `_api` already printed why (typically: someone is typing in that chat's input box) — carry on with the others
+        if failed:
+            print(f"{failed} of {len(kids)} not reached — retry those with `loom chats send <id> …`")
+        return
+    lead = w.get(c["reports_to"]) if c.get("reports_to") else (c if (w.workers.get(c["id"]) or c.get("lead")) else None)
+    if lead is None:
+        print("not on a team — `loom lead` makes this chat a lead; `loom chats spawn --worker …` / `loom chats adopt <lead> <chats…>` gives it workers")
+        return
+    kids = w.workers.get(lead["id"], [])
+
+    def member(x: dict, role: str) -> dict:
+        r = x.get("last_report") or {}
+        return {"id": x["id"], "role": role, "title": _title(x), "status": w.status(x["id"]), "archived": bool(x.get("archived")),
+                "last_active_ago": _ago(x.get("last_active")), "reported": r.get("status"), "report": _clip(r.get("text"), 160) or None,
+                "reported_ago": _ago(r.get("at")) if r.get("at") else None}
+
+    members = [member(lead, "lead"), *[member(k, "worker") for k in kids if not k.get("deleted")]]
+    if as_json:
+        _out_json(members)
+        return
+    rows = []
+    for m in members:
+        st = m["status"] + (" · archived" if m["archived"] else "")
+        rep = f"{m['reported']} {m['reported_ago']}: {m['report']}" if m["reported"] or m["report"] else ""
+        rows.append([m["role"] + ("  (you)" if m["id"] == _self_id() else ""), m["id"][:8], st, m["title"], rep])
+    _table(["role", "id", "status", "chat", "last report"], rows)
+
+
 def notify(
     text: str = typer.Argument(None, help="what you need from the user (`-` = stdin)"),
     file: str = typer.Option(None, "--file", "-f", help="read it from a file"),
+    user: bool = typer.Option(False, "--user", help="a WORKER only: really notify the user, not your lead (when your lead can't help)"),
 ) -> None:
     """Push a notification to the USER: you need their decision, approval or information to proceed.
+
+    If you are a WORKER on a team (you report to a lead), it goes to your LEAD instead — the user talks to the lead, who answers it or escalates it.
 
     It pops a desktop notification (if they enabled them) and sits in the dashboard's notification panel
     until they answer — inline, or by opening this chat. Then END YOUR TURN with the question: their reply
@@ -856,7 +1009,14 @@ def notify(
     if not msg or not msg.strip():
         _die("nothing to send (pass the text, `-` for stdin, or --file)")
     sid = _self_id() or _die("`loom notify` only works inside a loom chat (LOOM_CHAT_ID is unset) — it needs to know which chat is asking")
-    r = _api("POST", f"/chats/{sid}/notify", body={"text": msg})
+    r = _api("POST", f"/chats/{sid}/notify", body={"text": msg, "user": user})
+    if r.get("routed_to_lead"):
+        lead = _World().get(r["routed_to_lead"])
+        who = f"{_title(lead)} ({r['routed_to_lead'][:8]})" if lead else r["routed_to_lead"][:8]
+        print(f"sent to your lead {who} — NOT the user: the user talks to the lead, who answers it or escalates it. "
+              + ("" if r.get("delivered") else "(its input box is busy; it is delivered as soon as that clears.) ")
+              + "Now end your turn (or carry on with a safe default): the answer arrives in this chat from your lead. `loom notify --user` only if your lead can't help.")
+        return
     print(("pushed to the user's inbox" if r.get("created") else "already pending in the user's inbox (same text)") + f" (#{r['id']}). "
           "Now end your turn with the question — their reply arrives as your next message.")
 

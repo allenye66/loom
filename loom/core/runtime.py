@@ -101,6 +101,10 @@ is $LOOM_CHAT_ID. When the user asks you to look at or manage their loom chats, 
   loom pr status [<pr url|owner/repo#N|N>...]   GitHub status of your PRs (checks, review, mergeable) — instant, from loom's own sync
   loom chats pr <pr url|owner/repo#N|N>         which loom chat wrote that PR
   loom chats ask <id> "<question>"              ask a chat's agent a question, print its reply
+  loom lead [--off]  ·  loom team               mark this chat a LEAD (the user talks to it; spawned chats report back to it) · who is on the team
+  loom chats spawn … [--worker | --independent]  --worker: the new chat reports to you (automatic if you are a lead)
+  loom report "<text>" [--status done|blocked]  a WORKER types a report into its lead's chat — when finished, blocked, or with a finding
+  loom team --say "<text>"                      a LEAD tells all its workers (what the user told you applies to them; `loom notify` from a worker goes to its lead)
   loom board read|post|wait|ls                  your category's shared message board (see below)
   loom categories ls|add|rm|rename
 The user has several projects (repos); `ls`, `spawn`, and `categories` default to THIS chat's \
