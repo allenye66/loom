@@ -70,27 +70,31 @@ def create_task(
     wt_path = str(wt_base / slug)
 
     reclaim_archived_ports()
-    taken = _taken_offsets()
-    alloc = ports_mod.allocate(slug, cfg.ports.get("backend", 8000), cfg.ports.get("frontend", 3000), taken)
 
     chat_id = str(uuid.uuid4())  # the task's one chat, created with this id on first open
     locked_agent = agents.normalize_agent(agent)
     task = Task(
         id=slug, repo=cfg.name, repo_root=cfg.root, branch=branch, base_branch=base,
-        worktree_path=wt_path, state=TaskState.created, ports=alloc,
+        worktree_path=wt_path, state=TaskState.created, ports=None,
         created_at=registry.now_iso(), updated_at=registry.now_iso(), note=note,
         chat_id=chat_id,
     )
-    registry.upsert(task)
+    # The port offset is chosen inside the insert's own transaction: two chats created at the same instant (a lead spawning workers) can never be handed the same one.
+    registry.insert(task, allocate=lambda taken: ports_mod.allocate(slug, cfg.ports.get("backend", 8000), cfg.ports.get("frontend", 3000), taken))
     # Lock agent + terminal mode before first open so resume launches the right CLI.
     sessions_mod.set_overlay(chat_id, {"agent": locked_agent, "mode": "terminal"})
     try:
         wt.add_worktree(cfg.root, branch, wt_path, base)
-        task.state, task.note = TaskState.ready, None  # the worktree exists: the chat can open now, whatever setup is still doing
+        state, why = TaskState.ready, None  # the worktree exists: the chat can open now, whatever setup is still doing
     except Exception as e:  # noqa: BLE001 — surface to the user via task.note
-        task.state, task.note = TaskState.error, str(e)
-        task.ports = None  # a worktree that never came up must not keep holding a port offset
-    task = registry.upsert(task)
+        state, why = TaskState.error, str(e)
+
+    def settle(t: Task) -> None:
+        t.state, t.note = state, why
+        if state == TaskState.error:
+            t.ports = None  # a worktree that never came up must not keep holding a port offset
+
+    task = registry.update(task.id, settle) or task
     if task.state == TaskState.ready:
         _start_setup(cfg, task, block_setup)
     return registry.get_task(task.id) or task
@@ -132,15 +136,6 @@ def task_for_chat(chat_id: str) -> Task | None:
         if cwd:
             task = next((t for t in registry.list_tasks() if t.worktree_path == cwd), None)
     return task
-
-
-def _taken_offsets() -> set[int]:
-    """Port offsets currently in use — EXCLUDING error-state tasks. A task whose worktree failed to
-    create (or was removed out-of-band) keeps a Ports in the registry but has no live worktree/stack,
-    so counting its offset slowly starves the 1..PORT_RANGE pool. Error tasks get a fresh offset if
-    ever (re)started (see reallocate_ports / start_task), so dropping them here is safe — a dead
-    worktree's offset gets reused automatically."""
-    return {t.ports.offset for t in registry.list_tasks() if t.ports and t.state != TaskState.error}
 
 
 class ArchivedChat(RuntimeError):
@@ -187,14 +182,15 @@ def release_ports(task_id: str) -> Task | None:
     an offset — otherwise dead tasks pile up and eventually starve `allocate()`. A fresh offset is
     handed out again on unarchive / next start (see `reallocate_ports`, `start_task`). Not the only line of defence:
     `reclaim_archived_ports` repairs whatever this misses."""
-    task = registry.get_task(task_id)
-    if not task or not task.ports:
-        return task
-    if task.services or task.state == TaskState.running:
-        return task  # its stack is still up — the offset is in use. (Releasing it anyway is how archived chats came to be handed a fresh one later, D47.)
-    task.ports = None
-    task.updated_at = registry.now_iso()
-    return registry.upsert(task)
+    def release(t: Task) -> bool:
+        if not t.ports:
+            return False
+        if t.services or t.state == TaskState.running:
+            return False  # its stack is still up — the offset is in use. (Releasing it anyway is how archived chats came to be handed a fresh one later, D47.)
+        t.ports = None
+        return True
+
+    return registry.update(task_id, release)  # judged on the CURRENT record, not a snapshot
 
 
 def reallocate_ports(cfg: RepoConfig, task_id: str) -> Task | None:
@@ -205,10 +201,8 @@ def reallocate_ports(cfg: RepoConfig, task_id: str) -> Task | None:
     if not task or task.ports:
         return task
     reclaim_archived_ports()
-    taken = _taken_offsets()
-    task.ports = ports_mod.allocate(task.id, cfg.ports.get("backend", 8000), cfg.ports.get("frontend", 3000), taken)
-    task.updated_at = registry.now_iso()
-    return registry.upsert(task)
+    # chosen and written in one transaction — a concurrent create/start can't be given the same offset
+    return registry.allocate_ports(task_id, lambda taken: ports_mod.allocate(task_id, cfg.ports.get("backend", 8000), cfg.ports.get("frontend", 3000), taken))
 
 
 def remove_task(task_id: str, force: bool = False) -> None:
@@ -300,10 +294,12 @@ def start_task(cfg: RepoConfig, task_id: str, only: set[str] | None = None) -> T
         procs.append(
             ServiceProc(name=svc.name, pid=pid, port=port, health_url=_render(svc.health, ctx) if svc.health else None)
         )
-    # When starting a subset, keep the services we didn't touch + the ones we just (re)started.
-    task.services = ([s for s in task.services if s.name not in only] + procs) if only else procs
-    task.state = TaskState.running
-    return registry.upsert(task)
+    # When starting a subset, keep the services we didn't touch + the ones we just (re)started — judged on the CURRENT record.
+    def mark_running(t: Task) -> None:
+        t.services = ([s for s in t.services if s.name not in only] + procs) if only else procs
+        t.state = TaskState.running
+
+    return registry.update(task_id, mark_running) or task
 
 
 def _teardown(svc: ServiceProc) -> None:
@@ -323,10 +319,13 @@ def stop_task(task_id: str) -> None:
         return
     for svc in task.services:
         _teardown(svc)
-    task.services = []
-    if task.state == TaskState.running:
-        task.state = TaskState.stopped
-    registry.upsert(task)
+
+    def stopped(t: Task) -> None:
+        t.services = []
+        if t.state == TaskState.running:
+            t.state = TaskState.stopped
+
+    registry.update(task_id, stopped)
 
 
 def stop_services(task_id: str, names: set[str]) -> None:
@@ -337,8 +336,7 @@ def stop_services(task_id: str, names: set[str]) -> None:
     for svc in task.services:
         if svc.name in names:
             _teardown(svc)
-    task.services = [s for s in task.services if s.name not in names]
-    registry.upsert(task)
+    registry.update(task_id, lambda t: setattr(t, "services", [s for s in t.services if s.name not in names]))
 
 
 # git_status + health probes are the bulk of `GET /api/tasks` — and with dozens of worktrees they

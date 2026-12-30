@@ -9,7 +9,7 @@ memory manager's review marks (core/memory.py).
 
 THE RULE (D50): data lives here, in SQLite — transactional, queryable, one place agents and the dashboard both read and write. The browser's localStorage is for UI
 PREFERENCES only (which categories are folded, the active project, the sidebar's manual order). Still in JSON files and due to move, because they predate this
-rule: categories, the task registry and the repo list (the chat overlay moved in D51) — see docs/DECISIONS.md D50 for the plan.
+rule: categories and the repo list (the chat overlay moved in D51, the task registry in D53) — see docs/DECISIONS.md D50 for the plan.
 
 WAL mode, one short-lived autocommit connection per call (cheap, and safe across the server's
 threadpool and the CLI's separate processes); writers that must read-then-write take
@@ -183,6 +183,31 @@ CREATE TABLE IF NOT EXISTS chat_overlay (        -- everything loom or an agent 
 CREATE INDEX IF NOT EXISTS chat_overlay_reports_to ON chat_overlay (reports_to) WHERE reports_to IS NOT NULL;
 CREATE INDEX IF NOT EXISTS chat_overlay_archived   ON chat_overlay (archived);
 CREATE TABLE IF NOT EXISTS overlay_meta (        -- the overlay's change counter (other processes notice a write by it) and the one-time import marker
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tasks (               -- worktree tasks (core/registry.py, D53); replaces registry.json
+    id            TEXT PRIMARY KEY,              -- the branch slug
+    repo          TEXT NOT NULL,
+    repo_root     TEXT NOT NULL,
+    branch        TEXT NOT NULL,
+    base_branch   TEXT NOT NULL,
+    worktree_path TEXT NOT NULL,
+    state         TEXT NOT NULL,                 -- created | ready | running | stopped | archived | error
+    chat_id       TEXT,                          -- the task's single linked chat (1:1)
+    pr            INTEGER,
+    note          TEXT,
+    port_offset   INTEGER,                       -- NULL = holds no offset (archived / never allocated); the pool is bounded, so "who holds offset N" is a query
+    port_backend  INTEGER,
+    port_frontend INTEGER,
+    services      TEXT NOT NULL DEFAULT '[]',    -- JSON: the running dev-stack processes (transient)
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS tasks_chat   ON tasks (chat_id) WHERE chat_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS tasks_offset ON tasks (port_offset) WHERE port_offset IS NOT NULL;
+CREATE INDEX IF NOT EXISTS tasks_state  ON tasks (state);
+CREATE TABLE IF NOT EXISTS tasks_meta (          -- the registry's change counter (other processes notice a write by it) and the one-time import marker
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );

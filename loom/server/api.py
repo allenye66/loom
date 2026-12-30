@@ -519,9 +519,16 @@ def _task_chat_id(task) -> str | None:
             continue  # codex sub-agent threads in the worktree aren't adoptable chats
         if s.get("cwd") == task.worktree_path and (best is None or (s.get("last_active") or 0) > best[1]):
             best = (s["id"], s.get("last_active") or 0)
-    task.chat_id = best[0] if best else str(uuid.uuid4())
-    registry.upsert(task)
-    return task.chat_id
+    chosen = best[0] if best else str(uuid.uuid4())
+
+    def adopt(t) -> bool:
+        if t.chat_id:
+            return False  # another request linked one first: keep it
+        t.chat_id = chosen
+        return True
+
+    updated = registry.update(task.id, adopt)
+    return (updated.chat_id if updated else None) or chosen
 
 
 @router.get("/tasks/{task_id}/chat")

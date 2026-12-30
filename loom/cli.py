@@ -51,6 +51,13 @@ def overlay_export(path: str = typer.Argument("chats.json", help="where to write
     console.print(f"wrote {n} chats to {path}")
 
 
+@app.command("registry-export")
+def registry_export(path: str = typer.Argument("registry.json", help="where to write the pre-D53 style registry.json")) -> None:
+    """Write every task (worktree, branch, ports, state …) out as a registry.json — the way back to an older loom, or just a readable dump. Stop `loom serve` first if you will run an older loom on it."""
+    n = registry.export_json(path)
+    console.print(f"wrote {n} tasks to {path}")
+
+
 @app.command()
 def doctor() -> None:
     """Preflight: check loom's prerequisites (git/uv/node/claude, optional bun/tmux/gh/docker)."""

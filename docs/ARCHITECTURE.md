@@ -16,7 +16,7 @@ FastAPI app (loom/server)  ─────────────────�
         (legacy: a still-live classic tmux `loomx-<id>` session keeps tmux)
         │
 loom/core (logic)                      ~/.loom/ (state, gitignored)
-  ├── manager  → worktree, ports,        ├── registry.json     (tasks)
+  ├── manager  → worktree, ports,        ├── registry.json     (old task registry — imported once into loom.db, D53; the backup)
   │             process, tests           ├── chats.json        (old chat overlay — imported once into loom.db, D51; the backup)
   ├── sessions → agent transcripts      ├── sessions_index.json(chat index cache)
   ├── terminals → pty/tmux bridge        ├── repos.json        (registered repos)
@@ -114,6 +114,9 @@ root**, never from inside the worktree (so an untracked `.loom.yaml` is fine).
 ### Memory manager (D49)
 `core/memory.py` — scopes (global / each registered project / stray memory dirs, mapped with `sessions.claude_project_dir`), the per-scope **inventory** (frontmatter, index parsing, flags: orphan / old / dead-refs via `git ls-files` suffixes / big / new / changed), hash-bound review marks (SQLite `memory_kept` / `memory_seen`), checked writes, and reversible archive / delete (`~/.loom/memory-trash/<id>/` + `meta.json` with the removed index lines). `server/memory_api.py`: `GET /api/memory`, `GET /api/memory/scope?id=`, `GET|PUT /api/memory/file`, `POST /api/memory/action` (keep | unkeep | archive | delete | index | restore), `GET /api/memory/trash`.
 Dashboard `memory/`: `MemoryModal` (scopes, filters, bulk, list), `MemoryFileView` (viewer/editor — saves quote the hash the draft started from), `MemoryAudit` (stepper), `useMemoryActions` (toast + undo), `memoryStore` (open state).
+
+### Task registry (D53)
+`core/registry.py` — SQLite `tasks` (real columns: `state`, `chat_id`, `port_offset`/`port_backend`/`port_frontend`, paths, timestamps; `services` JSON) + `tasks_meta` (change counter, import marker). API: `list_tasks(fresh=False)`, `get_task`, `upsert` (whole row), **`update(id, fn)`** (atomic read-modify-write on the current record), `update_many`, **`insert(task, allocate=fn)` / `allocate_ports(id, fn)`** (offset chosen inside the transaction), `taken_offsets()`, `delete`, `export_json`. In-process cache refreshed by our own writes and by the counter for other processes; `get_task` falls back to the database. One-time non-destructive import of `registry.json`; `loom registry-export`.
 
 ### Chat overlay (D51) and marked Q&A (D52)
 `core/overlay.py` — SQLite `chat_overlay` (real columns for the important attributes, JSON `extra` for the rest; `reports_to` indexed) behind `overlay_all` / `get_overlay` / `set_overlay` (re-exported by `core/sessions.py`): atomic `BEGIN IMMEDIATE` merge, in-process cache + `overlay_meta.version` change counter for other processes, one-time non-destructive import of `chats.json`, `export_json` (`loom overlay-export`). `core/qapins.py` — SQLite `qa_pins` (question, asked_at, answer, answered_by agent|auto|user): `split_marker` / `on_prompt` (the `UserPromptSubmit` hook, via `workspace._qa_note` → a `<loom-qa>` block), `answer` (default: newest waiting; never replaces a user edit), `auto_answer` (the Stop fallback, `api.qa_stop`). Routes in `server/self_api.py`: `GET /chats/{id}/qa/pins`, `POST …/qa/answer`, `POST …/qa/pins`, `PUT|DELETE …/qa/pins/{pin}`. CLI: `loom qa [ls|answer|add|rm]`; `loom whoami` shows the Q&A line.
@@ -258,7 +261,7 @@ WS   /api/ws/term      (terminal mode — raw PTY bytes; core/terminals.py)
 ```
 
 ## State files (`~/.loom/`, gitignored)
-`registry.json` (tasks) · `categories.json` (sidebar categories) · `loom.db` (SQLite — D50: **the chat overlay (D51)**, chat notes, marked Q&A (D52), memory review marks, message boards, read cursors, per-chat context state, copied quotes; D22/D44) ·
+`categories.json` (sidebar categories) · `loom.db` (SQLite — D50: **the chat overlay (D51), the task registry (D53)**, chat notes, marked Q&A (D52), memory review marks, message boards, read cursors, per-chat context state, copied quotes; D22/D44) ·
 `sessions_index.json` (index cache) · `pr_created.json` (PR createdAt cache, D19) · `repos.json` · `usage.json` (statusLine usage) ·
 `needs/` (needs-you markers) · `briefs/` (status briefs + cost) · `trash/` (legacy: transcripts the old hard delete moved) ·
 `logs/` (`<task>-<service>.log`, `<task>-test.log`, `loomx-<chat>-pty.log`) ·
