@@ -9,7 +9,7 @@ memory manager's review marks (core/memory.py).
 
 THE RULE (D50): data lives here, in SQLite — transactional, queryable, one place agents and the dashboard both read and write. The browser's localStorage is for UI
 PREFERENCES only (which categories are folded, the active project, the sidebar's manual order). Still in JSON files and due to move, because they predate this
-rule: categories and the repo list (the chat overlay moved in D51, the task registry in D53) — see docs/DECISIONS.md D50 for the plan.
+rule: what is still JSON is the sidebar's manual order and the caches (the chat overlay moved in D51, the task registry in D53, categories and projects in D54) — see docs/DECISIONS.md D50 for the plan.
 
 WAL mode, one short-lived autocommit connection per call (cheap, and safe across the server's
 threadpool and the CLI's separate processes); writers that must read-then-write take
@@ -211,6 +211,31 @@ CREATE TABLE IF NOT EXISTS tasks_meta (          -- the registry's change counte
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS meta (                -- change counters ('<domain>.version': other processes notice a write by it) and one-time import markers ('<domain>.imported')
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS categories (          -- the sidebar's groups (core/categories.py, D54); replaces categories.json
+    id            TEXT PRIMARY KEY,
+    name          TEXT NOT NULL,
+    repo          TEXT,                          -- the project it belongs to (NULL = made before projects existed)
+    position      INTEGER NOT NULL,              -- display order, top to bottom (new ones go first: MIN - 1)
+    archived      INTEGER NOT NULL DEFAULT 0,
+    archived_at   REAL,
+    archived_with TEXT NOT NULL DEFAULT '[]'     -- JSON: the chats the archive itself archived (so restoring revives exactly those)
+);
+CREATE INDEX IF NOT EXISTS categories_repo ON categories (repo);
+CREATE TABLE IF NOT EXISTS category_assign (     -- which category a chat is filed under (none = Uncategorized)
+    chat_id     TEXT PRIMARY KEY,
+    category_id TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS category_assign_cat ON category_assign (category_id);
+CREATE TABLE IF NOT EXISTS repos (               -- the projects loom knows (core/repos.py, D54); replaces repos.json
+    name        TEXT PRIMARY KEY,
+    root        TEXT NOT NULL,
+    base_branch TEXT NOT NULL,
+    hidden      INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS qa_pins (             -- the questions the user marked with ★ and the answers the agent logged (core/qapins.py, D52)
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     chat_id     TEXT NOT NULL,
@@ -266,3 +291,14 @@ def connect():
         yield con
     finally:
         con.close()
+
+
+def meta_version(con, key: str) -> int:
+    """The change counter of one domain (`<domain>.version`): bumped by every write, so another process (or a cache) can tell the data moved."""
+    r = con.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    return int(r["value"]) if r else 0
+
+
+def meta_bump(con, key: str) -> int:
+    con.execute("INSERT INTO meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1", (key,))
+    return meta_version(con, key)

@@ -19,7 +19,7 @@ loom/core (logic)                      ~/.loom/ (state, gitignored)
   ├── manager  → worktree, ports,        ├── registry.json     (old task registry — imported once into loom.db, D53; the backup)
   │             process, tests           ├── chats.json        (old chat overlay — imported once into loom.db, D51; the backup)
   ├── sessions → agent transcripts      ├── sessions_index.json(chat index cache)
-  ├── terminals → pty/tmux bridge        ├── repos.json        (registered repos)
+  ├── terminals → pty/tmux bridge        ├── repos.json        (old project list — imported once into loom.db, D54; the backup)
   └── registry/repos → JSON stores       ├── trash/ logs/ worktrees/ pty-sockets/
 ```
 
@@ -44,11 +44,11 @@ loom manages two things: **worktree tasks** (isolated dev/test stacks) and
 | `core/manager.py` | Task lifecycle: `create_task` (worktree+alloc+setup), `start_task`/`stop_task` (Phase-2 dev servers), `remove_task`, `refresh_status`. |
 | `core/tests.py` | Isolated test runs: `build_test_run` (render cmd/env from `.loom.yaml`), `serialize_lock` (file lock so concurrent runs don't clash on one shared test resource). |
 | `core/doctor.py` | Preflight checks (git/uv/node + agent CLIs claude/grok/codex, one required; optional bun/tmux/gh/docker). |
-| `core/repos.py` | **Projects**: the `repos.json` registry (name→root). `register` takes any git repo (stored at its top level) and refuses a second repo with an existing name. | A project can be **hidden** (`hidden` flag, `set_hidden`; D26) — out of the dashboard, nothing deleted.
+| `core/repos.py` | **Projects**: the `repos` table in loom.db (name→root; D54, was `repos.json`). `register` takes any git repo (stored at its top level) and refuses a second repo with an existing name. | A project can be **hidden** (`hidden` flag, `set_hidden`; D26) — out of the dashboard, nothing deleted.
 | `core/agents.py` | **Agent adapters** (claude \| grok \| codex): argv/env construction per CLI, transcript discovery, needs-you hooks. Codex extras: it mints its own session id (no `--session-id`), so loom binds the discovered native id into the overlay (`agent_session_id`) via the `notify` hook file / a rollout cwd-scan, and resumes with `codex resume <that id>`. |
 | `core/sessions.py` | **Chat manager**: index `~/.claude/projects/**/*.jsonl` + `~/.grok/sessions/**` + `~/.codex/sessions/**` rollouts (mtime-cached), merge a local overlay, search, soft-trash, and `get_transcript()` (reconstruct a session into render items; claude + codex formats). Codex rows claimed by an `agent_session_id` binding are re-keyed to their loom chat id. Chat→task resolution: the `task.chat_id` link wins (homes adopted chats in their task's worktree), then worktree/repo cwd-prefix inference. |
 | `core/runtime.py` | Per-worktree runtime context: if a session's cwd is inside a worktree, build its `LOOM_*` env (ports/log dir) + the `<loom-runtime>` system-prompt note. Project-agnostic. Also the `<loom-harness>` note every chat gets (`HARNESS_NOTE`, via `agent_note`) and `harness_env` (`LOOM_API_URL` + loom's bin on PATH). |
-| `core/categories.py` | **Chat categories** (the sidebar groups), server-side in `categories.json` so agents see them: add/rename/remove/order/assign, `find` by id or name within a project, and `import_state` (idempotent merge of a browser's legacy localStorage categories). |
+| `core/categories.py` | **Chat categories** (the sidebar groups), server-side in SQLite (`categories` + `category_assign`, D54 — was `categories.json`) so agents see them: add/rename/remove/order/assign, `find` by id or name within a project, and `import_state` (idempotent merge of a browser's legacy localStorage categories). |
 | `core/sessindex.py` | **Session index** (D33): per-session facts (files, commits, PR titles, your messages) + Haiku summaries in `loom.db` (`session_index`, FTS5 `session_fts`); a background worker; `search()` (first pass), `snippets()` (raw-log excerpts); `/api/index/*`, `loom index`. |
 | `core/artifacts.py` · `artifacts/*` | **Artifact registry** (D34): per-chat log of what a chat produced (HTML reports, published claude.ai artifacts/docs, decks, PDFs, preview URLs) in `loom.db` (`artifacts`, FTS5 `artifacts_fts`, `artifact_scan`); sources user > agent (`loom artifact add`) > haiku (verified claims from the D33 summary) > tool (incremental transcript scan); durable copies in `~/.loom/artifacts/`; sandboxed file serving by id; the chat's `▦` drawer + the sidebar's cross-chat finder; feeds Find a session |
 | `core/findpr.py` · `findpr/*` | **Find a session** (D31/D33): describe it → Haiku understand → session index (FTS) + GitHub PRs → rank → verify with log excerpts; `POST /api/find-pr` job + poll; the sidebar "⌕ find a session" modal; `loom find`. |
@@ -114,6 +114,9 @@ root**, never from inside the worktree (so an untracked `.loom.yaml` is fine).
 ### Memory manager (D49)
 `core/memory.py` — scopes (global / each registered project / stray memory dirs, mapped with `sessions.claude_project_dir`), the per-scope **inventory** (frontmatter, index parsing, flags: orphan / old / dead-refs via `git ls-files` suffixes / big / new / changed), hash-bound review marks (SQLite `memory_kept` / `memory_seen`), checked writes, and reversible archive / delete (`~/.loom/memory-trash/<id>/` + `meta.json` with the removed index lines). `server/memory_api.py`: `GET /api/memory`, `GET /api/memory/scope?id=`, `GET|PUT /api/memory/file`, `POST /api/memory/action` (keep | unkeep | archive | delete | index | restore), `GET /api/memory/trash`.
 Dashboard `memory/`: `MemoryModal` (scopes, filters, bulk, list), `MemoryFileView` (viewer/editor — saves quote the hash the draft started from), `MemoryAudit` (stepper), `useMemoryActions` (toast + undo), `memoryStore` (open state).
+
+### Categories and projects (D54)
+`core/categories.py` — SQLite `categories` (`id`, `name`, `repo`, explicit `position`, `archived` / `archived_at` / `archived_with` JSON) + `category_assign` (`chat_id` → `category_id`, indexed by category). `get_state()` keeps the `{"categories": […], "assign": {…}}` shape; `find_or_add` is atomic (two agents creating the same category get one); `set_order` re-deals the slots the moved categories held. `core/repos.py` — SQLite `repos` (`name`, `root`, `base_branch`, `hidden`; listed alphabetically). Both read from an in-process snapshot (own writes drop it at once; other processes within a second, via `categories.version` / `repos.version` in the `meta` table, helpers `db.meta_version/meta_bump`), import their old JSON once and leave it in place; `loom categories-export` / `loom repos-export` write the old format back.
 
 ### Task registry (D53)
 `core/registry.py` — SQLite `tasks` (real columns: `state`, `chat_id`, `port_offset`/`port_backend`/`port_frontend`, paths, timestamps; `services` JSON) + `tasks_meta` (change counter, import marker). API: `list_tasks(fresh=False)`, `get_task`, `upsert` (whole row), **`update(id, fn)`** (atomic read-modify-write on the current record), `update_many`, **`insert(task, allocate=fn)` / `allocate_ports(id, fn)`** (offset chosen inside the transaction), `taken_offsets()`, `delete`, `export_json`. In-process cache refreshed by our own writes and by the counter for other processes; `get_task` falls back to the database. One-time non-destructive import of `registry.json`; `loom registry-export`.
@@ -261,8 +264,8 @@ WS   /api/ws/term      (terminal mode — raw PTY bytes; core/terminals.py)
 ```
 
 ## State files (`~/.loom/`, gitignored)
-`categories.json` (sidebar categories) · `loom.db` (SQLite — D50: **the chat overlay (D51), the task registry (D53)**, chat notes, marked Q&A (D52), memory review marks, message boards, read cursors, per-chat context state, copied quotes; D22/D44) ·
-`sessions_index.json` (index cache) · `pr_created.json` (PR createdAt cache, D19) · `repos.json` · `usage.json` (statusLine usage) ·
+`loom.db` (SQLite — D50: **the chat overlay (D51), the task registry (D53), categories and projects (D54)**, chat notes, marked Q&A (D52), memory review marks, message boards, read cursors, per-chat context state, copied quotes; D22/D44) ·
+`sessions_index.json` (index cache) · `pr_created.json` (PR createdAt cache, D19) · `usage.json` (statusLine usage) ·
 `needs/` (needs-you markers) · `briefs/` (status briefs + cost) · `trash/` (legacy: transcripts the old hard delete moved) ·
 `logs/` (`<task>-<service>.log`, `<task>-test.log`, `loomx-<chat>-pty.log`) ·
 `setup/` (`<task>.json`: the worktree's `setup:` status, D42; plus `logs/<task>-setup.log`) · `logs/recovery.log` (API-error recovery decisions, D45; incidents live in `loom.db`'s `recovery` table) ·

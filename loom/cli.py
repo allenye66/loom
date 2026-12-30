@@ -15,7 +15,7 @@ from rich.table import Table
 from loom import harness
 from loom.core import claude_session
 from loom.core import doctor as doctor_mod
-from loom.core import manager, overlay, registry, setuprun
+from loom.core import categories, manager, overlay, registry, repos, setuprun
 from loom.core import worktree as wt
 from loom.core.config import LOOM_API_HOST, LOOM_API_PORT, load_repo_config
 from loom.core.tests import build_test_run, serialize_lock
@@ -58,6 +58,20 @@ def registry_export(path: str = typer.Argument("registry.json", help="where to w
     console.print(f"wrote {n} tasks to {path}")
 
 
+@app.command("categories-export")
+def categories_export(path: str = typer.Argument("categories.json", help="where to write the pre-D54 style categories.json")) -> None:
+    """Write the sidebar categories and which chat is filed where as a categories.json — the way back to an older loom, or a readable dump."""
+    n = categories.export_json(path)
+    console.print(f"wrote {n} categories to {path}")
+
+
+@app.command("repos-export")
+def repos_export(path: str = typer.Argument("repos.json", help="where to write the pre-D54 style repos.json")) -> None:
+    """Write the registered projects as a repos.json — the way back to an older loom, or a readable dump."""
+    n = repos.export_json(path)
+    console.print(f"wrote {n} projects to {path}")
+
+
 @app.command()
 def doctor() -> None:
     """Preflight: check loom's prerequisites (git/uv/node/claude, optional bun/tmux/gh/docker)."""
@@ -93,8 +107,6 @@ def serve(
 @app.command("repo-add")
 def repo_add(root: str) -> None:
     """Register a repo as a project (any git repo; a .loom.yaml is optional)."""
-    from loom.core import repos
-
     info = repos.register(root)
     console.print(f"registered [bold]{info['name']}[/] → {info['root']}")
 
@@ -102,8 +114,6 @@ def repo_add(root: str) -> None:
 @app.command("repo-hide")
 def repo_hide(name: str) -> None:
     """Hide a project from the dashboard (its chats keep running; nothing is deleted)."""
-    from loom.core import repos
-
     try:
         repos.set_hidden(name, True)
     except ValueError as e:
@@ -114,8 +124,6 @@ def repo_hide(name: str) -> None:
 @app.command("repo-unhide")
 def repo_unhide(name: str) -> None:
     """Show a hidden project in the dashboard again."""
-    from loom.core import repos
-
     try:
         repos.set_hidden(name, False)
     except ValueError as e:
