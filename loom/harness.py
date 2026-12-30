@@ -60,6 +60,12 @@ notes_app = typer.Typer(
     help="This chat's notes — the free text you and the user both keep about it (stored in loom, shown in the dashboard's notes panel).",
 )
 
+qa_app = typer.Typer(
+    add_completion=False,
+    invoke_without_command=True,
+    help="The questions the user marked ★ in this chat, and the answers you log for them (shown in the chat's Q&A panel).",
+)
+
 WORKING_WITHIN_S = 6  # output within this many seconds = "working" (the sidebar's pulse window)
 _NONE_CATEGORY = {"none", "uncategorized", "-", ""}
 
@@ -976,6 +982,93 @@ def _notes_target(chat: str | None) -> dict:
     return w.resolve(chat or "self")
 
 
+# --- Q&A the user marks (D52) --------------------------------------------------------------------------------
+def _qa_chat(chat: str | None) -> str:
+    """This chat's id without the world fetch (an agent logs an answer at the end of a turn: it must be quick); another chat is resolved by name/prefix."""
+    if chat and chat != "self":
+        return _World().resolve(chat)["id"]
+    sid = _self_id()
+    if not sid:
+        _die("not inside a loom chat (LOOM_CHAT_ID unset) — pass --chat")
+    return sid
+
+
+def _stdin_text() -> str | None:
+    return None if sys.stdin.isatty() else sys.stdin.read()
+
+
+@qa_app.callback()
+def qa_main(ctx: typer.Context, chat: str = typer.Option(None, "--chat", "-c", help="another chat (default: this one)")) -> None:
+    """List the marked questions (no subcommand), or: answer / add / rm."""
+    ctx.obj = chat
+    if ctx.invoked_subcommand is None:
+        qa_ls(ctx)
+
+
+def qa_ls(ctx: typer.Context, as_json: bool = False) -> None:
+    sid = _qa_chat(ctx.obj)
+    r = _api("GET", f"/chats/{sid}/qa/pins")
+    if as_json:
+        return _out_json(r)
+    if not r["pins"]:
+        print("no marked questions — the user marks one with ★ at the start of a message (typing $ there does it); you can keep one yourself: loom qa add \"<question>\" \"<answer>\"")
+        return
+    for p in r["pins"]:
+        state = "waiting for your answer" if p["answer"] is None else f"answered by {p['answered_by']}"
+        print(f"#{p['n']} (pin {p['id']}) · {_ago(p['asked_at'])} · {state}\n  Q: {p['question'][:300]}")
+        if p["answer"]:
+            print("  A: " + p["answer"][:600].replace("\n", "\n     "))
+
+
+@qa_app.command("ls")
+def qa_ls_cmd(ctx: typer.Context, as_json: bool = typer.Option(False, "--json")) -> None:
+    """List the marked questions with their answers."""
+    qa_ls(ctx, as_json)
+
+
+@qa_app.command("answer")
+def qa_answer_cmd(
+    ctx: typer.Context,
+    args: list[str] = typer.Argument(None, help="[PIN] [ANSWER] — the pin number from the note loom attached to the marked message (default: the newest one still waiting); the answer on stdin (heredoc) or as text"),
+    file: str = typer.Option(None, "--file", "-f"),
+) -> None:
+    """Log your answer to a question the user marked ★ — a standalone, skimmable version (conclusion first, ~150 words at most). Do it once, at the end of your turn:
+
+        loom qa answer 41 <<'EOF'
+        <answer, markdown>
+        EOF
+    """
+    args = list(args or [])
+    pin = int(args.pop(0)) if args and args[0].isdigit() else None
+    text = _read_text(" ".join(args) if args else None, file, "answer") or _stdin_text()
+    if not text or not text.strip():
+        _die("no answer given (pass text, or pipe/heredoc it)")
+    sid = _qa_chat(ctx.obj)
+    p = _api("POST", f"/chats/{sid}/qa/answer", body={"text": text, "pin": pin})["pin"]
+    print(f"logged your answer to Q&A #{p['n']}: {p['question'][:80]}")
+
+
+@qa_app.command("add")
+def qa_add_cmd(
+    ctx: typer.Context,
+    question: str = typer.Argument(..., help="the question, as the user asked it"),
+    answer: str = typer.Argument(None, help="your answer (or on stdin)"),
+) -> None:
+    """Keep a question + answer in the chat's Q&A list — for a message that started with ★ when loom attached no pin (a non-Claude agent), or something you decide the user will want to find again."""
+    text = answer or _stdin_text()
+    sid = _qa_chat(ctx.obj)
+    p = _api("POST", f"/chats/{sid}/qa/pins", body={"question": question, "answer": text})["pin"]
+    print(f"kept as Q&A #{p['n']}{'' if p['answer'] else ' (no answer yet — `loom qa answer`)'}")
+
+
+@qa_app.command("rm")
+def qa_rm_cmd(ctx: typer.Context, pin: int = typer.Argument(..., help="pin id (as shown by `loom qa`)")) -> None:
+    """Remove a marked question."""
+    sid = _qa_chat(ctx.obj)
+    _api("DELETE", f"/chats/{sid}/qa/pins/{pin}")
+    print("removed")
+
+
 @notes_app.callback()
 def notes_main(ctx: typer.Context, chat: str = typer.Option(None, "--chat", "-c", help="another chat (default: this one)")) -> None:
     """Show this chat's notes (no subcommand), or: set / append / clear / ls."""
@@ -1415,6 +1508,7 @@ def whoami(as_json: bool = typer.Option(False, "--json")) -> None:
     live_kids = [k for k in kids if not k["archived"]]
     notes = p["notes"]
     arts = p["artifacts"]
+    qa_ = p["qa"]
     open_q = p["notifications"]["open"]
     lines = [
         ("id", sid),
@@ -1431,6 +1525,7 @@ def whoami(as_json: bool = typer.Option(False, "--json")) -> None:
         ("description", p.get("description") or "-"),
         ("prs", " ".join(f"#{x}" for x in (p.get("prs") or [])) + (f" (pinned #{p['pinned_pr']})" if p.get("pinned_pr") else "") or "-"),
         ("notes", (f"{notes['lines']} line{'s' if notes['lines'] != 1 else ''}, last edited by {'you' if notes['updated_by'] == sid else 'the user' if notes['updated_by'] == 'user' else 'chat ' + notes['updated_by'][:8]} {_ago(notes['updated_ms'] / 1000)} — `loom notes`") if notes else "none — `loom notes set|append \"…\"`"),
+        ("Q&A", (f"{qa_['kept']} kept" + (f", {len(qa_['waiting'])} waiting for your answer: " + "; ".join(f"pin {w['pin']} “{_clip(w['question'], 40)}”" for w in qa_["waiting"][:3]) + " — `loom qa answer <pin>`" if qa_["waiting"] else " — `loom qa`")) if qa_["kept"] else "none yet — the user marks a question with ★ (`loom qa`)"),
         ("artifacts", (f"{arts['count']}: " + "; ".join(_clip(str(x), 40) for x in arts["recent"][:3]) + " — `loom artifact ls`") if arts["count"] else "none — `loom artifact add`"),
         ("spawned by", f"{p['spawned_by']['name']} ({p['spawned_by']['id'][:8]})" if p.get("spawned_by") else "-"),
     ]

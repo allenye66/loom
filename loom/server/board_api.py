@@ -33,7 +33,7 @@ from pydantic import BaseModel
 from loom.core import board, categories, events, inbox, radar, recovery, teams, terminals, workspace
 from loom.core.mentions import mention_tokens, resolve_token
 from loom.server.inbox_api import _enrich
-from loom.server.api import _chat_cwd, relay_stop
+from loom.server.api import _chat_cwd, qa_stop, relay_stop
 
 _bg: set[asyncio.Task] = set()  # fire-and-forget tasks (a bare create_task can be garbage-collected mid-flight)
 
@@ -300,6 +300,8 @@ async def chat_event(sid: str, request: Request) -> str:
         if name == "Stop":
             _bg.add(t2 := asyncio.create_task(relay_stop(sid, data)))  # a worker that ended its turn on a question: tell its lead (D48)
             t2.add_done_callback(_bg.discard)
+            _bg.add(t3 := asyncio.create_task(qa_stop(sid, data)))  # a ★ question the agent didn't log an answer for: use its last message (D52)
+            t3.add_done_callback(_bg.discard)
     return ""
 
 

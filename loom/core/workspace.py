@@ -23,7 +23,7 @@ import contextlib
 import hashlib
 import time
 
-from loom.core import board, categories, db, inbox, manager, prnote, quotes, radar, sessions, setupnote, teams
+from loom.core import board, categories, db, inbox, manager, prnote, qapins, quotes, radar, sessions, setupnote, teams
 from loom.core.mentions import mention_tokens, resolve_token, slugify
 
 MAX_SIBLINGS = 12
@@ -186,17 +186,18 @@ def prompt_context(chat_id: str, prompt: str, *, session_id: str | None = None) 
     setup = setupnote.note(chat_id, session_id)  # for EVERY chat: its worktree's `setup:` is still installing / just finished / failed (D42)
     quoted = _quotes_note(chat_id, prompt, session_id)  # for EVERY chat: text pasted from another loom chat (D44)
     team = teams.note(chat_id, session_id)  # for EVERY chat: it leads a team / reports to a lead (D48)
+    kept = _qa_note(chat_id, prompt)  # for EVERY chat: the user marked this message as a question to keep (D52)
     state = categories.get_state()
     cat = categories.category_of(chat_id, state)
     tokens = mention_tokens(prompt)
     if not cat and not tokens:
-        solo = [x for x in (answer, setup, prs, quoted, team) if x]
+        solo = [x for x in (answer, setup, prs, quoted, team, kept) if x]
         return "<loom-context>\n" + "\n\n".join(solo) + "\n</loom-context>" if solo else ""  # the common case: free
 
     chats = loom_chats(state, include_archived=bool(tokens))
     me_row = next((c for c in chats if c["id"] == chat_id), None)
     me_name = title_of(me_row) if me_row else chat_label(chat_id)
-    parts: list[str] = [x for x in (answer, setup, prs, quoted, team) if x]
+    parts: list[str] = [x for x in (answer, setup, prs, quoted, team, kept) if x]
 
     board_on = bool(cat) and board.is_enabled(cat["id"])
     if cat:
@@ -234,6 +235,14 @@ def _quotes_note(chat_id: str, prompt: str, session_id: str | None) -> str:
     try:
         return quotes.note(chat_id, prompt, session_id)
     except Exception:  # noqa: BLE001 — never let the quotes table break a user's message
+        return ""
+
+
+def _qa_note(chat_id: str, prompt: str) -> str:
+    try:
+        pin = qapins.on_prompt(chat_id, prompt)
+        return qapins.note(pin) if pin else ""
+    except Exception:  # noqa: BLE001 — never let the Q&A table break a user's message
         return ""
 
 

@@ -15,7 +15,7 @@ from rich.table import Table
 from loom import harness
 from loom.core import claude_session
 from loom.core import doctor as doctor_mod
-from loom.core import manager, registry, setuprun
+from loom.core import manager, overlay, registry, setuprun
 from loom.core import worktree as wt
 from loom.core.config import LOOM_API_HOST, LOOM_API_PORT, load_repo_config
 from loom.core.tests import build_test_run, serialize_lock
@@ -29,6 +29,7 @@ app.add_typer(harness.chats_app, name="chats")
 app.add_typer(harness.categories_app, name="categories")
 app.add_typer(harness.board_app, name="board")
 app.add_typer(harness.notes_app, name="notes")
+app.add_typer(harness.qa_app, name="qa")
 app.command("whoami")(harness.whoami)
 app.command("projects")(harness.projects)
 app.command("notify")(harness.notify)
@@ -41,6 +42,13 @@ app.add_typer(harness.index_app, name="index")
 app.add_typer(harness.artifact_app, name="artifact")
 app.add_typer(harness.pr_app, name="pr")
 app.command("setup")(harness.setup_cmd)
+
+
+@app.command("overlay-export")
+def overlay_export(path: str = typer.Argument("chats.json", help="where to write the pre-D51 style chats.json")) -> None:
+    """Write every chat's overlay (name, star, archive, tags, team …) out as a chats.json — the way back to an older loom, or just a readable dump. Stop `loom serve` first if you will run an older loom on it."""
+    n = overlay.export_json(path)
+    console.print(f"wrote {n} chats to {path}")
 
 
 @app.command()

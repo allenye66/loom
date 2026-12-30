@@ -33,6 +33,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from loom.core import agents, github
+from loom.core import overlay as overlay_mod
 from loom.core import categories as categories_mod
 from loom.core import registry
 from loom.core import repos as repos_mod
@@ -43,7 +44,6 @@ GROK_SESSIONS = Path.home() / ".grok" / "sessions"
 CODEX_SESSIONS = Path.home() / ".codex" / "sessions"
 CODEX_SESSION_INDEX = Path.home() / ".codex" / "session_index.jsonl"
 TRASH_DIR = LOOM_HOME / "trash"
-OVERLAY_PATH = LOOM_HOME / "chats.json"
 INDEX_CACHE = LOOM_HOME / "sessions_index.json"
 
 
@@ -71,40 +71,11 @@ def _write_json(path: Path, data, compact: bool = False) -> None:
         raise
 
 
-# --- overlay (user-owned state) ----------------------------------------------
-# mtime/size-keyed cache of the parsed overlay. `get_overlay` was called once PER CHAT from
-# `_merge` (so `list_chats` re-read + re-parsed chats.json N times per request) — a big GIL-bound
-# cost that starved the terminal's event loop. Reads reuse this until the file changes.
-_overlay_cache: tuple[tuple[float, int], dict] | None = None
-
-
-def overlay_all() -> dict:
-    global _overlay_cache
-    try:
-        st = OVERLAY_PATH.stat()
-    except OSError:
-        return {}
-    key = (st.st_mtime, st.st_size)
-    if _overlay_cache is not None and _overlay_cache[0] == key:
-        return _overlay_cache[1]
-    data = _read_json(OVERLAY_PATH, {})
-    _overlay_cache = (key, data)
-    return data
-
-
-def get_overlay(sid: str) -> dict:
-    return overlay_all().get(sid, {})
-
-
-def set_overlay(sid: str, patch: dict) -> dict:
-    global _overlay_cache
-    data = _read_json(OVERLAY_PATH, {})  # fresh read → never mutate the cached dict in place
-    cur = data.get(sid, {})
-    cur.update(patch)
-    data[sid] = cur
-    _write_json(OVERLAY_PATH, data)
-    _overlay_cache = None  # invalidate; next overlay_all() reloads what we just wrote
-    return cur
+# --- overlay (user- and agent-owned state about a chat) ------------------------------
+# Lives in SQLite now (core/overlay.py, D51; the old chats.json is imported once and left alone); these names are what every caller already uses.
+overlay_all = overlay_mod.overlay_all
+get_overlay = overlay_mod.get_overlay
+set_overlay = overlay_mod.set_overlay
 
 
 # --- transcript parsing (metadata + prompts only) -----------------------------

@@ -6,7 +6,7 @@ import { findSentMessages } from './messageNav';
 // raw text: both sides are reduced to their letters and digits (`alnum`), which is immune to wrapping, bullets, `**bold**`, backticks and spacing.
 // Your own prompts are matched positionally too (they're drawn as shaded `❯` rows — messageNav.findSentMessages), which survives the placeholder cases.
 
-export type SearchMode = 'all' | 'mine' | 'qa';
+export type SearchMode = 'all' | 'mine';
 
 /** One-line description of a tool call (shared with the copy panel). */
 export function toolLine(t: any): string {

@@ -7,6 +7,10 @@
     POST /api/notes/import               one-time import of notes a browser kept in localStorage
     GET  /api/chats/{id}/qa              the user's messages with the agent's answers ({turns}); ?turn=N one turn, ?limit=N the last N
     GET  /api/chats/{id}/profile         everything about the chat in one object (what `loom whoami` prints)
+    GET  /api/chats/{id}/qa/pins         the questions the user marked ★ with the answers the agent logged (D52) — {pins}
+    POST /api/chats/{id}/qa/answer       log an answer ({text, pin?}); default the newest pin still waiting.  'agent' when X-Loom-Chat is the chat, else 'user'
+    POST /api/chats/{id}/qa/pins         keep a question on purpose ({question, answer?})
+    PUT|DELETE /api/chats/{id}/qa/pins/{pin}    edit by hand / remove
 
 `X-Loom-Chat` (the CLI sends $LOOM_CHAT_ID) is recorded as who wrote a note; the dashboard sends none, so its writes are 'user'.
 """
@@ -17,7 +21,7 @@ from fastapi import APIRouter, Header, HTTPException
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
-from loom.core import notes, qa, selfview, sessions
+from loom.core import notes, qa, qapins, selfview, sessions
 from loom.server.api import _known_chat
 
 router = APIRouter()
@@ -34,6 +38,21 @@ class NoteAppend(BaseModel):
 
 class NoteImport(BaseModel):
     notes: list[dict]
+
+
+class QaAnswerIn(BaseModel):
+    text: str
+    pin: int | None = None
+
+
+class QaPinIn(BaseModel):
+    question: str
+    answer: str | None = None
+
+
+class QaPinPatch(BaseModel):
+    question: str | None = None
+    answer: str | None = None
 
 
 def _by(x_loom_chat: str | None, sid: str) -> str:
@@ -104,3 +123,56 @@ async def chat_profile(sid: str) -> dict:
     sid = sessions.canonical_id(sid)
     await run_in_threadpool(_known_chat, sid)
     return await run_in_threadpool(selfview.profile, sid)
+
+
+# --- Q&A you mark (D52) ----------------------------------------------------------------------------------------------------------------------------------------------
+def _qa_by(x_loom_chat: str | None, sid: str) -> str:
+    """The agent itself (its CLI sends X-Loom-Chat) → 'agent'; the dashboard sends none → 'user'."""
+    return "agent" if x_loom_chat and sessions.canonical_id(x_loom_chat) == sid else "user"
+
+
+@router.get("/chats/{sid}/qa/pins")
+def qa_pins(sid: str) -> dict:
+    sid = sessions.canonical_id(sid)
+    return {"pins": qapins.list_pins(sid)}
+
+
+@router.post("/chats/{sid}/qa/answer")
+def qa_answer(sid: str, body: QaAnswerIn, x_loom_chat: str | None = Header(None)) -> dict:
+    sid = sessions.canonical_id(sid)
+    _known_chat(sid)
+    try:
+        return {"pin": qapins.answer(sid, body.text, body.pin, by=_qa_by(x_loom_chat, sid))}
+    except LookupError as e:
+        raise HTTPException(404, "no marked question in this chat to answer — the user marks one with ★ (or you can keep one yourself: `loom qa add \"<question>\" \"<answer>\"`)") from e
+    except qapins.AnswerLocked as e:
+        raise HTTPException(409, "the user edited this answer by hand; it is not replaced") from e
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@router.post("/chats/{sid}/qa/pins")
+def qa_add(sid: str, body: QaPinIn, x_loom_chat: str | None = Header(None)) -> dict:
+    sid = sessions.canonical_id(sid)
+    _known_chat(sid)
+    try:
+        return {"pin": qapins.add(sid, body.question, body.answer, by=_qa_by(x_loom_chat, sid))}
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@router.put("/chats/{sid}/qa/pins/{pin}")
+def qa_edit(sid: str, pin: int, body: QaPinPatch) -> dict:
+    sid = sessions.canonical_id(sid)
+    try:
+        return {"pin": qapins.edit(sid, pin, body.question, body.answer)}
+    except LookupError as e:
+        raise HTTPException(404, str(e)) from e
+
+
+@router.delete("/chats/{sid}/qa/pins/{pin}")
+def qa_delete(sid: str, pin: int) -> dict:
+    sid = sessions.canonical_id(sid)
+    if not qapins.delete(sid, pin):
+        raise HTTPException(404, "no such question in this chat")
+    return {"ok": True}

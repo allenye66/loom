@@ -9,7 +9,7 @@ memory manager's review marks (core/memory.py).
 
 THE RULE (D50): data lives here, in SQLite — transactional, queryable, one place agents and the dashboard both read and write. The browser's localStorage is for UI
 PREFERENCES only (which categories are folded, the active project, the sidebar's manual order). Still in JSON files and due to move, because they predate this
-rule: the chat overlay (chats.json: name / star / archive / tags / team …), categories, the task registry and the repo list — see docs/DECISIONS.md D50 for the plan.
+rule: categories, the task registry and the repo list (the chat overlay moved in D51) — see docs/DECISIONS.md D50 for the plan.
 
 WAL mode, one short-lived autocommit connection per call (cheap, and safe across the server's
 threadpool and the CLI's separate processes); writers that must read-then-write take
@@ -152,6 +152,51 @@ CREATE TABLE IF NOT EXISTS memory_kept (         -- memory files the user review
     sha  TEXT NOT NULL,
     at   REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS chat_overlay (        -- everything loom or an agent has set about a chat (core/overlay.py, D51); replaces chats.json
+    chat_id          TEXT PRIMARY KEY,
+    name             TEXT,
+    starred          INTEGER,                    -- NULL = never set; 0 / 1 once set (readers treat 0 and NULL alike)
+    muted            INTEGER,
+    hidden           INTEGER,
+    archived         INTEGER,
+    archived_at      REAL,
+    deleted          INTEGER,
+    mode             TEXT,
+    agent            TEXT,
+    model            TEXT,
+    effort           TEXT,
+    terminal_backend TEXT,
+    opened_at        REAL,
+    description      TEXT,
+    pr               INTEGER,                    -- a PR pinned to the chat
+    tags             TEXT,                       -- JSON list
+    spawned_by       TEXT,
+    reports_to       TEXT,                       -- the lead (D48)
+    lead             INTEGER,
+    last_report      TEXT,                       -- JSON {at, status, text}
+    turn_at          REAL,
+    agent_session_id TEXT,
+    orig_dir         TEXT,
+    extra            TEXT NOT NULL DEFAULT '{}', -- every other attribute (prs_scouted / prs_hidden / prs_pinned …) as JSON: a new attribute needs no migration
+    updated          REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chat_overlay_reports_to ON chat_overlay (reports_to) WHERE reports_to IS NOT NULL;
+CREATE INDEX IF NOT EXISTS chat_overlay_archived   ON chat_overlay (archived);
+CREATE TABLE IF NOT EXISTS overlay_meta (        -- the overlay's change counter (other processes notice a write by it) and the one-time import marker
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS qa_pins (             -- the questions the user marked with ★ and the answers the agent logged (core/qapins.py, D52)
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id     TEXT NOT NULL,
+    question    TEXT NOT NULL,                   -- what the user asked, without the ★
+    asked_at    REAL NOT NULL,
+    answer      TEXT,                            -- what the agent logged (markdown); NULL until it does
+    answered_at REAL,
+    answered_by TEXT,                            -- 'agent' | 'auto' (loom took the agent's last message because it logged none) | 'user' (edited / written by hand)
+    turn_ts     TEXT                             -- the question's transcript timestamp, to jump to it
+);
+CREATE INDEX IF NOT EXISTS qa_pins_chat ON qa_pins (chat_id, id);
 CREATE TABLE IF NOT EXISTS memory_seen (         -- when loom first looked at a project's memory dir: files written after it are "new"
     dir_key    TEXT PRIMARY KEY,
     first_seen REAL NOT NULL

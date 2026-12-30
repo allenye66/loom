@@ -11,6 +11,9 @@ const BOUNDARY = new Set(['\n', ' ', '\t']);
 const PASTE_ON = '\x1b[200~';
 const PASTE_OFF = '\x1b[201~';
 const MAX_SHOWN = 30;
+// What xterm itself sends back to the app's terminal queries — device attributes `\x1b[?1;2c`, cursor position `\x1b[12;40R`, status `\x1b[0n`, OSC/DCS answers. Not typing: it must not make the input look "touched".
+const TERMINAL_REPLY = /^\x1b(\[[?>]?[\d;]*[cRn]|\]|P)/;
+const QA_MARK = '★ '; // what `$` at the start of a message types (D52): the marker the server's UserPromptSubmit hook keeps as a Q&A question
 
 type Scored = { c: Chat; score: number; sameCat: boolean; sameRepo: boolean };
 
@@ -59,6 +62,9 @@ function rank(chats: Chat[], q: string, me: Chat | undefined): Scored[] {
  * (`C#`, `a#b`) never triggers. Esc cancels (types nothing); Backspace on an empty `#` query too.
  * For `@@`: Backspace on an empty query leaves a single `@`; Space types a literal `@@ `.
  *
+ * `$` at the very start of a message (an empty input) types `★ ` instead — the marker that makes the message a Q&A question to keep (D52); the agent is told and logs its answer. Like `#` it is swallowed
+ * (claude does nothing with `$`), and mid-message `$` (`$HOME`, `US$5`) types normally. `$$` takes the `★ ` back out and types one literal `$`; Backspace twice removes the marker.
+ *
  * Mounted once per terminal. `handleRef.current(data)` is called by the terminal's onData handler
  * for every chunk of keyboard input; returning true means "I consumed it, don't send it".
  */
@@ -77,7 +83,8 @@ export function MentionPicker({
   const [trigger, setTrigger] = useState<'#' | '@@'>('#'); // which keystroke opened the picker
   // Typing state outside React (read on every keystroke): the last typed char, and whether the
   // previous `@` sat at a word start. null = unknown (cursor moved, pasted, backspaced…) → no trigger.
-  const st = useRef<{ last: string | null; pendingAt: boolean }>({ last: '\n', pendingAt: false });
+  // `fresh`: nothing typed since the last submit / ^C / ^U — the input is empty, the only place `$` is a trigger. `mark`: chars of "★ " still in the input right after `$` typed it (2 → 0 as you backspace).
+  const st = useRef<{ last: string | null; pendingAt: boolean; fresh: boolean; mark: number }>({ last: '\n', pendingAt: false, fresh: true, mark: 0 });
 
   const { data: chats } = useQuery({
     queryKey: ['chats', { scope: 'all', tab: 'active', q: '' }],
@@ -105,7 +112,7 @@ export function MentionPicker({
     const slug = slugify(titleOf(c)) || c.id.slice(0, 8);
     const token = (slugCounts.get(slug) ?? 0) > 1 ? `${slug}~${c.id.slice(0, 4)}` : slug;
     sendRef.current?.(`${PASTE_ON}@${token} ${PASTE_OFF}`);
-    st.current = { last: ' ', pendingAt: false };
+    st.current = { last: ' ', pendingAt: false, fresh: false, mark: 0 };
     close();
   };
 
@@ -114,14 +121,14 @@ export function MentionPicker({
   // Literal text for a `#` that turned out not to be a mention (an issue ref, a heading…).
   const literal = (text: string) => {
     sendRef.current?.('#' + text);
-    st.current = { last: text.length ? text[text.length - 1] : '#', pendingAt: false };
+    st.current = { last: text.length ? text[text.length - 1] : '#', pendingAt: false, fresh: false, mark: 0 };
     close();
   };
   const PUNCT = /^[.,;:!?)\]}'"]$/;
 
   handleRef.current = (d: string): boolean => {
-    // Terminal-generated reports (focus in/out) aren't typing: leave state alone, let them through.
-    if (d === '\x1b[I' || d === '\x1b[O') return false;
+    // Terminal-generated reports (focus in/out, answers to the agent's terminal queries) aren't typing: leave state alone, let them through.
+    if (d === '\x1b[I' || d === '\x1b[O' || TERMINAL_REPLY.test(d)) return false;
 
     if (open) {
       const hash = trigger === '#';
@@ -134,7 +141,7 @@ export function MentionPicker({
         // Cancelled. `#` was never forwarded and `@@`'s first @ is already out, so the cursor sits at
         // the word start we triggered at — a boundary again (an "unknown" state would make the next
         // trigger silently not fire).
-        st.current = { last: ' ', pendingAt: false };
+        st.current = { last: ' ', pendingAt: false, fresh: false, mark: 0 };
         close();
         return true;
       }
@@ -149,7 +156,7 @@ export function MentionPicker({
       if (d === '\x7f') {
         if (q === '') {
           if (!hash) sendRef.current?.('@'); // `@@`: undo one of the two @s
-          st.current = { last: hash ? ' ' : '@', pendingAt: false };
+          st.current = { last: hash ? ' ' : '@', pendingAt: false, fresh: false, mark: 0 };
           close();
         } else {
           setQ(q.slice(0, -1));
@@ -159,7 +166,7 @@ export function MentionPicker({
       }
       if (d === ' ' && q === '') {
         sendRef.current?.(hash ? '# ' : '@@ '); // a literal "# " (heading) / "@@ "
-        st.current = { last: ' ', pendingAt: false };
+        st.current = { last: ' ', pendingAt: false, fresh: false, mark: 0 };
         close();
         return true;
       }
@@ -180,8 +187,28 @@ export function MentionPicker({
       return true; // swallow everything else (other escape sequences) while the picker is up
     }
 
-    // --- closed: watch for `#` / `@@` at the start of a word ---
+    // --- closed: watch for `$` at the start of a message, `#` / `@@` at the start of a word ---
     const s = st.current;
+    const wasFresh = s.fresh;
+    const wasMark = s.mark;
+    s.fresh = false;
+    s.mark = 0;
+    if (d === '$') {
+      if (wasFresh) {
+        // `$` on an empty input → "★ " (this message is a question to keep). Swallowed, like `#`: claude's input box never sees the `$`.
+        s.mark = QA_MARK.length;
+        s.last = ' ';
+        sendRef.current?.(QA_MARK);
+        return true;
+      }
+      if (wasMark === QA_MARK.length) {
+        sendRef.current?.('\x7f\x7f$'); // `$$` → take the "★ " back out and type a literal $ (a price, a shell prompt)
+        s.last = '$';
+        return true;
+      }
+      s.last = '$';
+      return false; // mid-message `$` (`$HOME`, `US$5`): type it normally
+    }
     if (d === '#') {
       if (s.last !== null && BOUNDARY.has(s.last)) {
         s.pendingAt = false;
@@ -212,9 +239,17 @@ export function MentionPicker({
       return false;
     }
     s.pendingAt = false;
-    if (d === '\r') s.last = '\n';
-    else if (d === '\x03' || d === '\x15') s.last = '\n';
-    else if (d.length === 1 && d >= ' ' && d !== '\x7f') s.last = d;
+    if (d === '\r') {
+      s.last = '\n';
+      s.fresh = true;
+    } else if (d === '\x03' || d === '\x15') {
+      s.last = '\n';
+      s.fresh = true;
+    } else if (d === '\x7f' && wasMark > 0) {
+      s.mark = wasMark - 1; // backing the "★ " out: once it is gone the input is empty again, and `$` is live again
+      s.fresh = s.mark === 0;
+      s.last = null;
+    } else if (d.length === 1 && d >= ' ' && d !== '\x7f') s.last = d;
     else s.last = null; // backspace, escape sequences, pastes: we no longer know what precedes the cursor
     return false;
   };

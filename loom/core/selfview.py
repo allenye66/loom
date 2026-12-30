@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import contextlib
 
-from loom.core import artifacts, categories, inbox, notes, recovery, registry, sessions, setuprun, teams, terminals
+from loom.core import artifacts, categories, inbox, notes, qapins, recovery, registry, sessions, setuprun, teams, terminals
 
 
 def _ref(chat_id: str | None) -> dict | None:
@@ -57,6 +57,8 @@ def profile(sid: str) -> dict:
     }
     n = notes.get(sid)
     out["notes"] = {"text": n["text"], "lines": len(n["text"].splitlines()), "updated_ms": n["updated_ms"], "updated_by": n["updated_by"]} if n else None
+    pins = qapins.list_pins(sid)
+    out["qa"] = {"kept": len(pins), "waiting": [{"pin": p["id"], "question": p["question"][:200]} for p in pins if p["answer"] is None]}
     arts = artifacts.list_chat(sid)
     out["artifacts"] = {"count": len(arts), "recent": [a.get("title") or a.get("ref") for a in arts[:5]]}
     out["notifications"] = {"open": [{"id": i["id"], "text": i["text"]} for i in inbox.open_for_chat(sid)]}

@@ -43,6 +43,7 @@ from loom.core import (
     prlink,
     prnote,
     prscout,
+    qapins,
     sessindex,
     recovery,
     registry,
@@ -982,6 +983,29 @@ async def relay_stop(sid: str, data: dict) -> None:
             await send_report(sid, "question", question, auto=True)
     except Exception as e:  # noqa: BLE001 — never let the safety net break the hook
         print(f"[loom] relay for {sid[:8]} skipped: {e!r}", flush=True)
+
+
+async def qa_stop(sid: str, data: dict) -> None:
+    """A turn just ended (Stop hook). Any marked question (★, D52) the agent still hasn't logged an answer for gets the agent's last message as its answer, labelled 'auto' —
+    so the Q&A list never fills with empty questions when an agent forgets. The Stop hook fires BEFORE the turn's last message is flushed to the transcript: wait a few seconds."""
+    try:
+        sid = sessions.canonical_id(sid)
+        if not await run_in_threadpool(qapins.waiting, sid):
+            return
+        prev = None
+        for _ in range(10):
+            await asyncio.sleep(1.5)  # the agent may be logging its answer in this very moment
+            pending = await run_in_threadpool(qapins.waiting, sid)
+            if not pending:
+                return
+            text, ts = await run_in_threadpool(teams.last_assistant, data.get("transcript_path"), 6000)
+            if text and ts is not None and ts >= max(p["asked_at"] for p in pending) - 1:
+                if text == prev:  # the same last message on two reads in a row: the transcript has caught up with the end of the turn
+                    await run_in_threadpool(qapins.auto_answer, sid, text, ts)
+                    return
+                prev = text
+    except Exception as e:  # noqa: BLE001 — a safety net must never break the hook
+        print(f"[loom] qa fallback for {sid[:8]} skipped: {e!r}", flush=True)
 
 
 # --- categories (sidebar groups; server-side so agents see them — core/categories.py) --------

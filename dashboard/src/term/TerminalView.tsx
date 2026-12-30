@@ -14,6 +14,8 @@ import { TeamChip, TeamStrip } from '../chat/TeamStrip';
 import { ArtifactsPanel } from '../artifacts/ArtifactsPanel';
 import { useChatArtifacts } from '../artifacts/artifactsApi';
 import { NotesPanel } from '../notes/NotesPanel';
+import { QaPanel } from '../qa/QaPanel';
+import { useQaPins, type QaPin } from '../qa/qaPins';
 import { useNote } from '../notes/notesStore';
 import { STATUS_TONE, StatusPanel } from '../status/StatusPanel';
 import { UsageChip } from '../usage/UsageChip';
@@ -28,8 +30,7 @@ import { refreshCategories } from '../categories/categoriesStore';
 import { toast } from '../ui/toast';
 import { createMessageNav, type JumpResult } from './messageNav';
 import { JumpBar, SearchPanel, type JumpOutcome, type SearchState } from './SearchPanel';
-import { computeResults, isMine, locateInTerminal, targetFor, toolLine, type JumpTarget, type LocateResult, type Result } from './searchModel';
-import { buildQa, filterQa, questionResult, turnResult } from './qaModel';
+import { alnum, computeResults, isMine, locateInTerminal, targetFor, toolLine, type JumpTarget, type LocateResult, type Result } from './searchModel';
 import { captureReadingPosition, restoreReadingPosition } from './readingPosition';
 import { matchPaste, pasteToast, promptsAfter, recordCopy, withReference } from './quotes';
 
@@ -299,21 +300,17 @@ export function TerminalView({
   const [search, setSearch] = useState<SearchState>({ open: false, q: '', mode: 'all', active: null });
   const locateRef = useRef<((t: JumpTarget) => LocateResult) | null>(null); // the effect owns xterm; it publishes "find this message and scroll to it"
   const [jumpMsg, setJumpMsg] = useState<string | null>(null); // a note on the jump bar ("closest match", "nothing older…")
+  // Q&A drawer (D52): only the questions you marked (a message starting with ★ — typing `$` at its start writes that), each with the answer its agent logged.
+  const [qaOpen, setQaOpen] = usePersistedFlag('loom.qaPanelOpen');
+  const qa = useQaPins(resume, qaOpen);
   const searching = search.open || search.active !== null;
   const { data: tItems, isLoading: tLoading } = useQuery({
     queryKey: ['transcript', resume], // shared with the copy-text panel
     queryFn: () => fetch(`/api/chats/${resume}/transcript`).then((r) => r.json()).then((d) => (d.items ?? []) as any[]),
-    enabled: !!resume && searching,
+    enabled: !!resume && (searching || qaOpen),
     refetchOnWindowFocus: false,
   });
-  // Q&A (D43): your messages each with its answer. `qaAll` is every turn; `qaTurns` the ones matching the box; in Q&A mode the results ARE those turns
-  // (each pointing at its answer), so the list's keyboard/jump handling and the floating ‹ older / newer › bar work on them unchanged.
-  const qaAll = useMemo(() => buildQa(tItems), [tItems]);
-  const qaTurns = useMemo(() => filterQa(qaAll, search.q), [qaAll, search.q]);
-  const sResults = useMemo(
-    () => (search.mode === 'qa' ? qaTurns.map((t) => turnResult(tItems ?? [], t)) : computeResults(tItems, search.q, search.mode)),
-    [tItems, search.q, search.mode, qaTurns],
-  );
+  const sResults = useMemo(() => computeResults(tItems, search.q, search.mode), [tItems, search.q, search.mode]);
   const nPrompts = useMemo(() => (tItems ?? []).filter(isMine).length, [tItems]); // yours — not the ones other agents sent in
   const locateFor = (r: Result | undefined): JumpOutcome => {
     const find = locateRef.current;
@@ -322,15 +319,23 @@ export function TerminalView({
     return out.ok ? { ok: true, approx: out.approx } : { ok: false, reason: out.reason };
   };
   const locateResult = (i: number): JumpOutcome => locateFor(sResults[i]);
-  // Q&A: scroll the terminal to the QUESTION of turn i (the row click goes to its answer). The bar then steps turn by turn.
-  const jumpToQuestion = (i: number): JumpOutcome => {
-    const t = qaTurns[i];
-    const out = locateFor(t && questionResult(t));
-    if (out.ok) {
-      setSearch((s) => ({ ...s, open: false, active: i }));
-      setJumpMsg(out.approx ? 'closest match' : null);
-    }
-    return out;
+  // Q&A: scroll the terminal to where you asked a kept question — found in the transcript by its text (the ★ was stripped; the message still contains it), the one asked closest to when it was kept.
+  const jumpToPin = (p: QaPin): string | null => {
+    const items = tItems ?? [];
+    const want = alnum(p.question).slice(0, 60);
+    let best = -1;
+    let bestGap = Infinity;
+    items.forEach((it, i) => {
+      if (!isMine(it) || !want || !alnum(String(it.text ?? '')).includes(want)) return;
+      const gap = Math.abs((Date.parse(it.ts ?? '') || 0) / 1000 - p.asked_at);
+      if (gap <= bestGap) [best, bestGap] = [i, gap];
+    });
+    if (best < 0) return items.length ? 'that message isn’t in the transcript any more' : 'the transcript is still loading — try again in a moment';
+    const out = locateFor({ idx: best, it: items[best], snip: { text: p.question, count: 0 }, n: null });
+    if (!out.ok) return out.reason;
+    setJumpMsg(out.approx ? 'closest match' : null);
+    setJumpNote({ text: out.approx ? 'closest match' : `Q&A #${p.n}`, id: Date.now() });
+    return null;
   };
   const jumpToResult = (i: number): JumpOutcome => {
     const out = locateResult(i);
@@ -364,7 +369,7 @@ export function TerminalView({
   const [scrolledUp, setScrolledUp] = useState(false); // viewport above live output → ↓ is useful
   const [jumpNote, setJumpNote] = useState<{ text: string; id: number } | null>(null);
 
-  // Per-chat notes drawer (localStorage-backed via notesStore). `note` drives the header dot.
+  // Per-chat notes drawer (server-backed via notesStore). `note` drives the header dot.
   const [notesOpen, setNotesOpen] = usePersistedFlag('loom.notesPanelOpen');
   const note = useNote(resume);
   // Status brief drawer, docked above notes. Open → the server keeps the brief fresh (turn end /
@@ -1024,7 +1029,7 @@ export function TerminalView({
                 }}
                 title="search this chat — and jump the terminal to what you find. Switch to “my messages” to walk through everything you sent"
                 className={`text-[11px] mono border rounded px-2 py-0.5 shrink-0 ${
-                  (search.open || search.active !== null) && search.mode !== 'qa' ? 'border-accent-dim text-accent bg-accent/10' : 'border-edge text-muted hover:text-ink'
+                  search.open || search.active !== null ? 'border-accent-dim text-accent bg-accent/10' : 'border-edge text-muted hover:text-ink'
                 }`}
               >
                 search
@@ -1032,16 +1037,16 @@ export function TerminalView({
             )}
             {resume && (
               <button
-                onClick={() => {
-                  setShowText(false);
-                  setSearch((s) => (s.open && s.mode === 'qa' ? { ...s, open: false, active: null } : { ...s, open: true, mode: 'qa', active: null }));
-                }}
-                title="Q&A: each question you asked with the agent’s answer — read the answer here instead of scrolling past everything the agents said in between"
-                className={`text-[11px] mono border rounded px-2 py-0.5 shrink-0 ${
-                  (search.open || search.active !== null) && search.mode === 'qa' ? 'border-accent-dim text-accent bg-accent/10' : 'border-edge text-muted hover:text-ink'
+                data-testid="qa-button"
+                onClick={() => setQaOpen((v) => !v)}
+                title="Q&A: the questions you marked — type $ at the start of a message (it becomes ★) and the agent logs its answer here"
+                className={`text-[11px] mono border rounded px-2 py-0.5 shrink-0 inline-flex items-center gap-1.5 ${
+                  qaOpen ? 'border-accent-dim text-accent bg-accent/10' : 'border-edge text-muted hover:text-ink'
                 }`}
               >
+                <span className={qa.pins.length ? 'text-accent' : 'text-muted/60'}>★</span>
                 Q&amp;A
+                {qa.pins.length > 0 && <span className="leading-none">{qa.waiting ? `${qa.pins.length - qa.waiting}/${qa.pins.length}` : qa.pins.length}</span>}
               </button>
             )}
             <button
@@ -1123,13 +1128,7 @@ export function TerminalView({
             )}
             {!search.open && search.active !== null && sResults[search.active] && (
               <JumpBar
-                label={
-                  search.mode === 'qa'
-                    ? `Q&A · #${qaTurns[search.active]?.n ?? ''}${search.q.trim() ? ` · “${search.q.trim()}”` : ''}`
-                    : search.mode === 'mine'
-                      ? search.q.trim() ? `your messages · “${search.q.trim()}”` : 'your messages'
-                      : `“${search.q.trim()}”`
-                }
+                label={search.mode === 'mine' ? (search.q.trim() ? `your messages · “${search.q.trim()}”` : 'your messages') : `“${search.q.trim()}”`}
                 pos={search.active}
                 total={sResults.length}
                 note={jumpMsg}
@@ -1149,21 +1148,32 @@ export function TerminalView({
               </div>
             )}
           </div>
-          {resume && (statusOpen || artifactsOpen || notesOpen) && (
-            <div className={`${statusOpen || artifactsOpen ? 'w-96' : 'w-80'} shrink-0 border-l border-edge flex flex-col min-h-0`}>
+          {resume && (statusOpen || artifactsOpen || notesOpen || qaOpen) && (
+            <div className={`${statusOpen || artifactsOpen || qaOpen ? 'w-96' : 'w-80'} shrink-0 border-l border-edge flex flex-col min-h-0`}>
               {statusOpen && (
                 <StatusPanel
                   chatId={resume}
                   state={brief}
                   onClose={() => setStatusOpen(false)}
-                  className={artifactsOpen || notesOpen ? 'flex-[3]' : 'flex-1'}
+                  className={artifactsOpen || notesOpen || qaOpen ? 'flex-[3]' : 'flex-1'}
                 />
               )}
               {artifactsOpen && (
                 <ArtifactsPanel
                   chatId={resume}
                   onClose={() => setArtifactsOpen(false)}
-                  className={`${statusOpen || notesOpen ? 'flex-[3]' : 'flex-1'}${statusOpen ? ' border-t border-edge' : ''}`}
+                  className={`${statusOpen || notesOpen || qaOpen ? 'flex-[3]' : 'flex-1'}${statusOpen ? ' border-t border-edge' : ''}`}
+                />
+              )}
+              {qaOpen && (
+                <QaPanel
+                  pins={qa.pins}
+                  canJump={backend !== 'tmux'}
+                  onJump={jumpToPin}
+                  onEdit={qa.edit}
+                  onRemove={qa.remove}
+                  onClose={() => setQaOpen(false)}
+                  className={`${statusOpen || artifactsOpen || notesOpen ? 'flex-[3] ' : 'flex-1 '}${statusOpen || artifactsOpen ? 'border-t border-edge' : ''}`}
                 />
               )}
               {notesOpen && (
@@ -1171,7 +1181,7 @@ export function TerminalView({
                   chatId={resume}
                   meta={{ title: title ?? liveAgent ?? resume.slice(0, 8), cwd, agent: liveAgent ?? agent ?? undefined }}
                   onClose={() => setNotesOpen(false)}
-                  className={statusOpen || artifactsOpen ? 'flex-[2] border-t border-edge' : 'flex-1'}
+                  className={statusOpen || artifactsOpen || qaOpen ? 'flex-[2] border-t border-edge' : 'flex-1'}
                 />
               )}
             </div>
@@ -1195,12 +1205,9 @@ export function TerminalView({
             results={sResults}
             nPrompts={nPrompts}
             nItems={tItems?.length ?? 0}
-            turns={qaTurns}
-            nTurns={qaAll.length}
             loading={tLoading}
             canJump={backend !== 'tmux'}
             onJump={jumpToResult}
-            onJumpQuestion={jumpToQuestion}
             onClose={() => setSearch((s) => ({ ...s, open: false, active: null }))}
           />
         )}
