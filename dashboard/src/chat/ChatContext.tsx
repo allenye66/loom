@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { NotesModal } from '../notes/NotesModal';
 import { ArtifactsModal } from '../artifacts/ArtifactsModal';
+import { MemoryModal } from '../memory/MemoryModal';
 import { FindPrModal } from '../findpr/FindPrModal';
 import { ChatCtx, ChatShellCtx, type ActiveChat, type ChatShell, type PendingChat } from './openChat';
 
@@ -103,6 +104,7 @@ export function ChatProvider({ children }: { children: ReactNode }) {
         <NotesModal />
         <FindPrModal />
         <ArtifactsModal />
+        <MemoryModal />
       </ChatShellCtx.Provider>
     </ChatCtx.Provider>
   );

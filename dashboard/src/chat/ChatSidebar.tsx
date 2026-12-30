@@ -7,6 +7,7 @@ import { BoardButton } from '../board/BoardButtons';
 import { MuteButton } from '../notify/mute';
 import { NotifyBell } from '../notify/inbox';
 import { openArtifactsModal } from '../artifacts/artifactsStore';
+import { openMemoryModal } from '../memory/memoryStore';
 import { NotesButton } from '../notes/NotesButton';
 import { openFindPr } from '../findpr/findPrStore';
 import { setActiveProjectName } from './activeProject';
@@ -1504,6 +1505,14 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
           className="w-full text-[11px] mono px-2 py-1.5 rounded border border-edge text-muted hover:text-ink inline-flex items-center justify-center gap-1.5"
         >
           ▦ artifacts
+        </button>
+        <button
+          onClick={() => openMemoryModal()}
+          data-testid="memory-button"
+          title="memory — what Claude remembers about each project: which files are loaded into every chat, which are stale or never seen, and keep / edit / archive / delete (with undo)"
+          className="w-full text-[11px] mono px-2 py-1.5 rounded border border-edge text-muted hover:text-ink inline-flex items-center justify-center gap-1.5"
+        >
+          ◈ memory
         </button>
         <NotesButton
           label="✎ all notes"

@@ -111,6 +111,10 @@ loom manages two things: **worktree tasks** (isolated dev/test stacks) and
 worktree via the serialize lock. Config always read from the **registered repo
 root**, never from inside the worktree (so an untracked `.loom.yaml` is fine).
 
+### Memory manager (D49)
+`core/memory.py` — scopes (global / each registered project / stray memory dirs, mapped with `sessions.claude_project_dir`), the per-scope **inventory** (frontmatter, index parsing, flags: orphan / old / dead-refs via `git ls-files` suffixes / big / new / changed), hash-bound review marks (`~/.loom/memory_review.json`), checked writes, and reversible archive / delete (`~/.loom/memory-trash/<id>/` + `meta.json` with the removed index lines). `server/memory_api.py`: `GET /api/memory`, `GET /api/memory/scope?id=`, `GET|PUT /api/memory/file`, `POST /api/memory/action` (keep | unkeep | archive | delete | index | restore), `GET /api/memory/trash`.
+Dashboard `memory/`: `MemoryModal` (scopes, filters, bulk, list), `MemoryFileView` (viewer/editor — saves quote the hash the draft started from), `MemoryAudit` (stepper), `useMemoryActions` (toast + undo), `memoryStore` (open state).
+
 ### Teams (D48)
 `core/teams.py` — leads and the workers that report to them. State is two overlay fields (`lead`, `reports_to`) plus a worker's `last_report` and `turn_at`; chat rows carry them (`sessions._merge`). `PATCH /chats/{id}` takes `lead` / `reports_to` (validated: no loops, ≤ 4 levels);
 `POST /spawn` takes `worker` / `report_to` / `independent`; `POST /chats/{id}/report` (`api.send_report`) types a tagged message into the lead's chat — also what a worker's `loom notify` is routed through (`inbox_api.notify`) and what the Stop-hook relay (`api.relay_stop`, called from `board_api.chat_event`) uses when a worker ended its
