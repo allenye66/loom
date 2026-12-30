@@ -988,7 +988,7 @@ export function TerminalView({
             {resume && (
               <button
                 onClick={() => setNotesOpen((v) => !v)}
-                title="notes for this chat (saved to this browser)"
+                title="notes for this chat (saved in loom — your agent can read and add to them with `loom notes`)"
                 className={`text-[11px] mono border rounded px-2 py-0.5 shrink-0 inline-flex items-center gap-1.5 ${
                   notesOpen ? 'border-accent-dim text-accent bg-accent/10' : 'border-edge text-muted hover:text-ink'
                 }`}

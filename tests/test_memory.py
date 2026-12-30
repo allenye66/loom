@@ -66,11 +66,11 @@ check("a memory written AFTER loom first looked is flagged 'new' (the review que
 memory.keep(K("fresh.md")); memory.keep(K("rotten.md"))
 f = {x["file"]: x for x in memory.inventory("project:shop")["files"]}
 check("keep clears the flags' need for review (file stays flagged but needs_review=False, kept=True)", f["rotten.md"]["kept"] and not f["rotten.md"]["needs_review"] and f["fresh.md"]["kept"] and "new" not in f["fresh.md"]["flags"], f["rotten.md"])
-check("kept marks live in loom's own file; the memory file's bytes are untouched by keep", K("rotten.md") in json.loads(memory.REVIEW_PATH.read_text())["kept"] and memory.sha_of((MD / "rotten.md").read_bytes()) == f["rotten.md"]["sha"])
+check("kept marks live in loom's SQLite (memory_kept); the memory file's bytes are untouched by keep", K("rotten.md") in memory._kept_all() and memory.sha_of((MD / "rotten.md").read_bytes()) == f["rotten.md"]["sha"])
 time.sleep(0.05); (MD / "rotten.md").write_text((MD / "rotten.md").read_text() + "\nan agent added a line\n")
 f = {x["file"]: x for x in memory.inventory("project:shop")["files"]}
 check("a kept memory that an agent EDITS afterwards is flagged 'changed' and needs review again (the keep was bound to the old content)", "changed" in f["rotten.md"]["flags"] and f["rotten.md"]["needs_review"] and not f["rotten.md"]["kept"], f["rotten.md"])
-memory.keep(K("rotten.md"), False); check("unkeep removes the mark", not json.loads(memory.REVIEW_PATH.read_text())["kept"].get(K("rotten.md")))
+memory.keep(K("rotten.md"), False); check("unkeep removes the mark", not memory._kept_all().get(K("rotten.md")))
 
 # ---- 4. read / write rules --------------------------------------------------------------------------------------------------------------------------------
 r = memory.read_file(K("good.md"))
@@ -119,7 +119,7 @@ except memory.MemoryProblem: ok = True
 check("restore ids can't walk out of the trash dir", ok)
 tid_probe = memory.delete(K("orph2.md"))["trash_id"] if mem("orph2.md", "probe") else None
 check("trash listing shows what can still be restored (name, kind, whether it had an index line)", any(t["id"] == tid_probe and t["name"] == "orph2.md" and t["kind"] == "delete" for t in memory.trash_list()), memory.trash_list()[:2])
-check("a kept mark is dropped when the file is archived/deleted", K("fresh.md") in json.loads(memory.REVIEW_PATH.read_text())["kept"] and (memory.archive(K("fresh.md")) and K("fresh.md") not in json.loads(memory.REVIEW_PATH.read_text())["kept"]))
+check("a kept mark is dropped when the file is archived/deleted", K("fresh.md") in memory._kept_all() and (memory.archive(K("fresh.md")) and K("fresh.md") not in memory._kept_all()))
 
 # ---- 6. add an orphan to the index (a deliberate, single-file act) ------------------------------------------------------------------------------------------
 mem("orph.md", "a thing worth always loading", "reference", "the one-line hook for the index")
@@ -142,5 +142,11 @@ except HTTPException as e: code = e.status_code
 check("PUT with a stale sha → 409", code == 409, code)
 tid = api.memory_action(api.ActionIn(action="delete", paths=[K("orph.md")]))["results"][0]["trash_id"]
 check("restore via the action endpoint", api.memory_action(api.ActionIn(action="restore", trash_id=tid))["results"][0]["ok"] and (MD / "orph.md").exists())
+
+# ---- 8. the first version kept marks in memory_review.json: they are imported into SQLite once (D50) -------------------------------------------------------------
+legacy_path = str(MD / "good.md")
+memory.LEGACY_REVIEW_PATH.write_text(json.dumps({"kept": {legacy_path: {"sha": memory.sha_of((MD / "good.md").read_bytes()), "at": 1.0}}, "first_seen": {"-legacy-key": 5.0}}))
+memory._legacy_done = False
+check("legacy memory_review.json marks are imported into SQLite (kept + first_seen) and the file is set aside", legacy_path in memory._kept_all() and not memory.LEGACY_REVIEW_PATH.exists() and memory.LEGACY_REVIEW_PATH.with_suffix(".json.migrated").exists() and memory._first_seen("-legacy-key", 99.0) == 5.0)
 shutil.rmtree(ROOT, ignore_errors=True)
 print("\nFAILED:" if fails else "\nALL PASS", fails or ""); sys.exit(1 if fails else 0)

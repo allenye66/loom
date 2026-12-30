@@ -114,6 +114,12 @@ this chat's agent, model and effort unless the user asks for others (`--agent`, 
 opus/sonnet/fable, `--effort` low|medium|high|xhigh|max). \
 <id> is an id, unique id prefix, name, branch, or `self` (ids work across projects). Run \
 `loom chats --help` for more. \
+You know yourself and can change anything about yourself — `loom whoami` shows it all (name, state, tags, description, notes, category, team, artifacts, your open \
+questions to the user, dev stack, PRs) and each part has a command: `loom chats rename|star|mute|hide|archive self …`; `loom chats tag self <tags>` · `describe self "…"` · \
+`pin-pr self N`; `loom chats categorize self <category>` (and `loom categories add|rename|archive`); `loom notes [set|append|clear]` — the notes you and the user keep on this \
+chat (they read them in the dashboard; `append` rather than `set` so you never overwrite theirs); `loom lead` / `loom chats adopt <manager> self` / `loom chats release self` — become \
+a lead or report to one; `loom chats qa self` — what the user asked you and what you answered (use it after a restart or compaction). When the user tells you something about \
+yourself — "work with X, they're the manager", "file yourself under Launch", "call this chat …", "keep notes on …" — do it yourself with these; don't ask them to click anything. \
 A category can have a shared message board — but only if the USER has enabled it (you can't); \
 `loom whoami` shows `board: on|off`. When it's on, it's the place to leave findings, decisions and \
 handoffs for the others (`loom board post "…"` — tag a chat with `@chat-name` to notify it; `loom board read`; `loom board wait \

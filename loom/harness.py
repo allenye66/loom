@@ -54,6 +54,11 @@ board_app = typer.Typer(
     add_completion=False,
     help="The shared message board of a category: post findings/handoffs, read what you missed, wait for others.",
 )
+notes_app = typer.Typer(
+    add_completion=False,
+    invoke_without_command=True,
+    help="This chat's notes — the free text you and the user both keep about it (stored in loom, shown in the dashboard's notes panel).",
+)
 
 WORKING_WITHIN_S = 6  # output within this many seconds = "working" (the sidebar's pulse window)
 _NONE_CATEGORY = {"none", "uncategorized", "-", ""}
@@ -875,6 +880,168 @@ def chats_open(ref: str = typer.Argument(...)) -> None:
     print(url)
 
 
+# --- managing a chat's own state (D50): tags, description, hidden, pinned PR, notes, Q&A --------------------------------------------------------------------
+@chats_app.command("tag")
+def chats_tag(
+    ref: str = typer.Argument(..., help="chat (`self` = this chat)"),
+    tags: list[str] = typer.Argument(..., help="tags to add"),
+    remove: bool = typer.Option(False, "--remove", "-r", help="remove these tags instead"),
+    replace: bool = typer.Option(False, "--set", help="make these the ONLY tags"),
+) -> None:
+    """Add (or --remove, or --set) tags on a chat. Tags are searchable in the sidebar."""
+    w = _World()
+    c = w.resolve(ref)
+    cur = list(c.get("tags") or [])
+    want = [t.strip() for t in tags if t.strip()]
+    new = want if replace else [t for t in cur if t not in want] if remove else cur + [t for t in want if t not in cur]
+    _api("PATCH", f"/chats/{c['id']}", body={"tags": new})
+    print(f"{c['id'][:8]}  {_title(c)}  tags: {', '.join(new) or '(none)'}")
+
+
+@chats_app.command("describe")
+def chats_describe(
+    ref: str = typer.Argument(..., help="chat (`self` = this chat)"),
+    text: str = typer.Argument(None, help="a one-line description (`-` = stdin); empty clears it"),
+) -> None:
+    """Set a chat's one-line description (shown on hover and searched by the sidebar)."""
+    w = _World()
+    c = w.resolve(ref)
+    body = _read_text(text, None, "description") if text else ""
+    _api("PATCH", f"/chats/{c['id']}", body={"description": (body or "").strip()})
+    print(f"{c['id'][:8]}  {_title(c)}  description: {(body or '').strip() or '(cleared)'}")
+
+
+@chats_app.command("hide")
+def chats_hide(refs: list[str] = typer.Argument(..., help="chats to hide from the sidebar (not archived — they keep running)"), dry_run: bool = typer.Option(False, "--dry-run", "-n")) -> None:
+    """Hide chats from the sidebar's active list without archiving them."""
+    _bulk_patch(refs, {"hidden": True}, "hide", dry_run)
+
+
+@chats_app.command("unhide")
+def chats_unhide(refs: list[str] = typer.Argument(...), dry_run: bool = typer.Option(False, "--dry-run", "-n")) -> None:
+    """Bring hidden chats back into the sidebar."""
+    _bulk_patch(refs, {"hidden": False}, "unhide", dry_run)
+
+
+@chats_app.command("pin-pr")
+def chats_pin_pr(
+    ref: str = typer.Argument(..., help="chat (`self` = this chat)"),
+    number: int = typer.Argument(..., help="PR number to attach to the chat (a PR it didn't create)"),
+) -> None:
+    """Pin a PR to a chat (it shows in the sidebar and header like one the chat created)."""
+    c = _World().resolve(ref)
+    _api("PATCH", f"/chats/{c['id']}", body={"pr": number})
+    print(f"{c['id'][:8]}  {_title(c)}  pinned PR #{number}")
+
+
+@chats_app.command("qa")
+def chats_qa(
+    ref: str = typer.Argument("self", help="chat (default: this one)"),
+    last: int = typer.Option(10, "--last", "-n", help="how many of the most recent turns (0 = all)"),
+    turn: int = typer.Option(None, "--turn", "-t", help="one turn, in full (numbers as listed)"),
+    full: bool = typer.Option(False, "--full", help="don't truncate"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """The USER's messages to a chat, each with the agent's answer — the conversation without the tool calls and the other agents' chatter.
+
+    Handy after your context was compacted or you were restarted: what was I asked, and what did I answer?"""
+    c = _World().resolve(ref)
+    params = {"turn": turn} if turn is not None else ({"limit": last} if last else {})
+    r = _api("GET", f"/chats/{c['id']}/qa", params=params, timeout=120)
+    if as_json:
+        _out_json(r)
+        return
+    turns = r["turns"]
+    if not turns:
+        print("no questions from the user in this chat yet" if turn is None else f"no turn #{turn} (there are {r['total']})")
+        return
+    one = turn is not None
+    for t in turns:
+        a = (t.get("answer") or {}).get("text") or "(no answer yet)" + (" — the agent is still working" if t.get("live") else "")
+        q = t["q"]
+        lim = None if (full or one) else 220
+        print(f"#{t['n']}  Q: {q if lim is None else _clip(q, lim)}")
+        print(f"     A: {a if lim is None else _clip(a, lim)}")
+        extra = f"{t['tools']} tool calls" + (f", {len(t['peers'])} messages from other agents" if t.get("peers") else "")
+        print(f"     ({extra})")
+        if one and t.get("peers"):
+            for p in t["peers"]:
+                print(f"     peer {p['label']}: {_clip(p['text'], 300)}" + (f"\n       → {_clip(p['reply']['text'], 300)}" if p.get("reply") else ""))
+    if not one and r["total"] > len(turns):
+        print(f"… {r['total'] - len(turns)} earlier turn(s) — `loom chats qa {ref} --last 0` for all, `--turn N` for one in full")
+
+
+def _notes_target(chat: str | None) -> dict:
+    w = _World()
+    return w.resolve(chat or "self")
+
+
+@notes_app.callback()
+def notes_main(ctx: typer.Context, chat: str = typer.Option(None, "--chat", "-c", help="another chat (default: this one)")) -> None:
+    """Show this chat's notes (no subcommand), or: set / append / clear / ls."""
+    ctx.obj = chat
+    if ctx.invoked_subcommand is None:
+        notes_show(ctx)
+
+
+def notes_show(ctx: typer.Context) -> None:
+    c = _notes_target(ctx.obj)
+    n = _api("GET", f"/chats/{c['id']}/notes")["note"]
+    if not n:
+        print(f"no notes on {c['id'][:8]}  {_title(c)} — `loom notes set \"…\"` or `loom notes append \"…\"`")
+        return
+    who = "you" if n["updated_by"] == _self_id() else ("the user" if n["updated_by"] == "user" else f"chat {n['updated_by'][:8]}")
+    print(f"notes on {c['id'][:8]}  {_title(c)} — last edited by {who}, {_ago(n['updated'] / 1000)}\n")
+    print(n["text"])
+
+
+@notes_app.command("show")
+def notes_show_cmd(ctx: typer.Context) -> None:
+    """Print the notes."""
+    notes_show(ctx)
+
+
+@notes_app.command("set")
+def notes_set(ctx: typer.Context, text: str = typer.Argument(None, help="the new notes (`-` = stdin); REPLACES what is there"), file: str = typer.Option(None, "--file", "-f")) -> None:
+    """Replace the notes. (To add without losing what the user wrote, use `append`.)"""
+    body = _read_text(text, file, "notes") or ""
+    c = _notes_target(ctx.obj)
+    _api("PUT", f"/chats/{c['id']}/notes", body={"text": body})
+    print(f"notes on {c['id'][:8]} {'replaced' if body.strip() else 'cleared'} ({len(body.splitlines())} lines)")
+
+
+@notes_app.command("append")
+def notes_append(ctx: typer.Context, text: str = typer.Argument(None, help="a line to add (`-` = stdin)"), file: str = typer.Option(None, "--file", "-f")) -> None:
+    """Add to the end of the notes (atomic — never overwrites what the user typed meanwhile)."""
+    body = _read_text(text, file, "notes")
+    if not body or not body.strip():
+        _die("nothing to add")
+    c = _notes_target(ctx.obj)
+    n = _api("POST", f"/chats/{c['id']}/notes/append", body={"text": body})["note"]
+    print(f"added to the notes on {c['id'][:8]} ({len(n['text'].splitlines())} lines now)")
+
+
+@notes_app.command("clear")
+def notes_clear(ctx: typer.Context) -> None:
+    """Delete the notes."""
+    c = _notes_target(ctx.obj)
+    _api("PUT", f"/chats/{c['id']}/notes", body={"text": ""})
+    print(f"notes on {c['id'][:8]} cleared")
+
+
+@notes_app.command("ls")
+def notes_ls(ctx: typer.Context) -> None:
+    """Every chat that has notes (this project's first)."""
+    w = _World()
+    rows = _api("GET", "/notes")["notes"]
+    proj = w.default_project()
+    rows.sort(key=lambda n: (n.get("repo") != proj, -n["updated"]))
+    if not rows:
+        print("no notes anywhere")
+        return
+    _table(["id", "project", "chat", "by", "ago", "notes"], [[n["id"][:8], n.get("repo") or "-", _clip(n["title"], 24), "user" if n["updated_by"] == "user" else n["updated_by"][:8], _ago(n["updated"] / 1000), _clip(n["text"].replace("\n", " ⏎ "), 60)] for n in rows])
+
+
 # --- teams (D48): leads and the workers that report to them -----------------------------------------------------------------------------
 @chats_app.command("adopt")
 def chats_adopt(
@@ -1227,18 +1394,64 @@ def index_run_cmd(ref: str = typer.Argument(None, help="chat to index now (defau
 
 
 def whoami(as_json: bool = typer.Option(False, "--json")) -> None:
-    """Which loom chat this shell is (project, category, branch, worktree, status)."""
+    """Everything about this chat: who it is, its state, tags, notes, team, category, artifacts, open questions, what is running — and (via `--json`) the same as data.
+
+    Anything shown here you can change with a `loom` command (see `loom chats --help`, `loom notes`, `loom lead`, `loom categories --help`)."""
     sid = _self_id()
     if not sid:
         print(f"not inside a loom chat (LOOM_CHAT_ID unset) · loom at {_base()}")
         return
-    w = _World()
-    c = w.get(sid) or {"id": sid, "display_title": "(no transcript yet)"}
+    p = _api("GET", f"/chats/{sid}/profile", timeout=60)
     if as_json:
-        s = _settings(sid)
-        _out_json({**_row_json(w, c), "model": s.get("model"), "effort": s.get("effort")})
+        _out_json({**p, "url": f"{_base()}/?chat={sid}"})
         return
-    _print_meta(w, c)
+    st = p["state"]
+    flags = [k for k in ("starred", "muted", "hidden", "archived") if st.get(k)]
+    w = _World()
+    t = w.terms.get(sid) or {}
+    status = w.status(sid) + (f" (last output {t['idle_sec']:.0f}s ago)" if t.get("idle_sec") is not None else "")
+    team = p["team"]
+    kids = [k for k in team["workers"] if k]
+    live_kids = [k for k in kids if not k["archived"]]
+    notes = p["notes"]
+    arts = p["artifacts"]
+    open_q = p["notifications"]["open"]
+    lines = [
+        ("id", sid),
+        ("name", p.get("name") or "(not named — `loom chats rename self \"…\"`)"),
+        ("title", p.get("title") or "-"),
+        ("status", status),
+        ("state", ", ".join(flags) or "active (not starred, muted, hidden or archived)"),
+        ("project", p.get("project") or "-"),
+        ("category", (p["category"] or {}).get("name") or "Uncategorized"),
+        ("branch", p.get("branch") or "-"),
+        ("agent", f"{p.get('agent') or '-'} · {p.get('model') or 'default model'} · effort {p.get('effort') or '-'}"),
+        ("worktree", p.get("worktree") or "-"),
+        ("tags", ", ".join(p["tags"]) or "-"),
+        ("description", p.get("description") or "-"),
+        ("prs", " ".join(f"#{x}" for x in (p.get("prs") or [])) + (f" (pinned #{p['pinned_pr']})" if p.get("pinned_pr") else "") or "-"),
+        ("notes", (f"{notes['lines']} line{'s' if notes['lines'] != 1 else ''}, last edited by {'you' if notes['updated_by'] == sid else 'the user' if notes['updated_by'] == 'user' else 'chat ' + notes['updated_by'][:8]} {_ago(notes['updated_ms'] / 1000)} — `loom notes`") if notes else "none — `loom notes set|append \"…\"`"),
+        ("artifacts", (f"{arts['count']}: " + "; ".join(_clip(str(x), 40) for x in arts["recent"][:3]) + " — `loom artifact ls`") if arts["count"] else "none — `loom artifact add`"),
+        ("spawned by", f"{p['spawned_by']['name']} ({p['spawned_by']['id'][:8]})" if p.get("spawned_by") else "-"),
+    ]
+    tl = []
+    if team["reports_to"]:
+        tl.append(f"reports to {team['reports_to']['name']} ({team['reports_to']['id'][:8]})")
+    if kids or team["lead"]:
+        tl.append(f"LEAD of {len(live_kids)} active worker{'s' if len(live_kids) != 1 else ''}" + (f" (+{len(kids) - len(live_kids)} archived)" if len(kids) != len(live_kids) else "") if kids else "LEAD (no workers yet)")
+    lines.append(("team", (" · ".join(tl) + " — `loom team`") if tl else "none — `loom lead`, or `loom chats adopt <lead> self` to report to one"))
+    if open_q:
+        lines.append(("asked user", f"{len(open_q)} open question{'s' if len(open_q) != 1 else ''}: " + _clip(open_q[0]["text"], 70)))
+    if p.get("recovery"):
+        lines.append(("recovery", f"{p['recovery'].get('status')} — {p['recovery'].get('label') or p['recovery'].get('kind') or ''}"))
+    if p.get("setup"):
+        lines.append(("setup", p["setup"]["text"]))
+    ds = p.get("dev_stack")
+    if ds:
+        lines.append(("dev stack", f"{ds['state']}" + (f" — backend :{ds['ports']['backend']}, frontend :{ds['ports']['frontend']}" if ds.get("ports") else " — no ports (archived)")))
+    lines.append(("url", f"{_base()}/?chat={sid}"))
+    for k, v in lines:
+        print(f"{k:<11} {v}")
     _print_workspace(sid)
     _print_pr_status(sid)
 

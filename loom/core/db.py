@@ -4,10 +4,12 @@ Today: the per-category message boards (core/board.py), the per-chat "what have 
 this agent" markers (core/workspace.py), the agent lifecycle event ledger (core/events.py), the user's
 inbox of agent-pushed notifications (core/inbox.py), the PR scout's per-chat bookkeeping
 (core/prscout.py), the session index (core/sessindex.py), the artifact registry (core/artifacts.py) and
-quotes copied from one chat to paste into another (core/quotes.py).
-loom's older state (chat overlay, categories,
-registry) stays in JSON files; they have a single writer (the server) and work fine, and moving
-them is a separate, riskier job than adding a new feature on a solid base.
+quotes copied from one chat to paste into another (core/quotes.py), per-chat notes (core/notes.py, D50) and the
+memory manager's review marks (core/memory.py).
+
+THE RULE (D50): data lives here, in SQLite — transactional, queryable, one place agents and the dashboard both read and write. The browser's localStorage is for UI
+PREFERENCES only (which categories are folded, the active project, the sidebar's manual order). Still in JSON files and due to move, because they predate this
+rule: the chat overlay (chats.json: name / star / archive / tags / team …), categories, the task registry and the repo list — see docs/DECISIONS.md D50 for the plan.
 
 WAL mode, one short-lived autocommit connection per call (cheap, and safe across the server's
 threadpool and the CLI's separate processes); writers that must read-then-write take
@@ -138,6 +140,21 @@ CREATE TABLE IF NOT EXISTS recovery (
     chat_id TEXT PRIMARY KEY,
     state   TEXT NOT NULL,                       -- JSON: the chat's API-error recovery state (core/recovery.py, D45)
     updated REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chat_notes (          -- the user's (and the agent's) notes about a chat (core/notes.py, D50): free text, readable and writable by both
+    chat_id    TEXT PRIMARY KEY,
+    text       TEXT    NOT NULL,
+    updated_ms INTEGER NOT NULL,                 -- monotonic per note: a save quotes the value it started from and is refused if the note moved on
+    updated_by TEXT    NOT NULL DEFAULT 'user'   -- 'user' (the dashboard) | the chat id of the agent that wrote it
+);
+CREATE TABLE IF NOT EXISTS memory_kept (         -- memory files the user reviewed and kept (core/memory.py): bound to the content hash, so an edit un-keeps
+    path TEXT PRIMARY KEY,
+    sha  TEXT NOT NULL,
+    at   REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memory_seen (         -- when loom first looked at a project's memory dir: files written after it are "new"
+    dir_key    TEXT PRIMARY KEY,
+    first_seen REAL NOT NULL
 );
 """
 

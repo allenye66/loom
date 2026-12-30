@@ -756,6 +756,21 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
   const flatOf = (starts?: Row[]) =>
     teamsOn ? flattenTeams(orderedRows, teams, teamOpts, starts) : (starts ?? orderedRows).map((row) => ({ row, depth: 0 }));
   const groupStarts = (gid: string | null) => orderedRows.filter((r) => catOf(r.id) === gid && !(teamsOn && teams.nested.has(r.id)));
+  // Filed in this category but drawn under their leader in ANOTHER one (an agent put itself in "Launch" while reporting to a manager elsewhere): the category still
+  // shows them — as a dim one-line pointer, not a second copy — so "which chats are in Launch?" has the right answer.
+  const rootLeader = (r: Row): Row => {
+    let cur = r;
+    for (let i = 0; i < 12 && cur.reportsTo && teams.nested.has(cur.id); i++) {
+      const up = rowById.get(cur.reportsTo);
+      if (!up) break;
+      cur = up;
+    }
+    return cur;
+  };
+  const groupRefs = (gid: string | null) =>
+    teamsOn && !hideWorkers
+      ? orderedRows.filter((r) => catOf(r.id) === gid && teams.nested.has(r.id) && catOf(rootLeader(r).id) !== gid).map((r) => ({ row: r, leader: rootLeader(r) }))
+      : [];
   // Rows top to bottom as shown (group by group when grouped), so a multi-chat drag keeps its on-screen order.
   const visibleRows = (grouped ? groups.flatMap((g) => flatOf(groupStarts(g.id))) : flatOf()).map((x) => x.row);
   // A selection only makes sense for the list it was made in.
@@ -1443,7 +1458,8 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
       {grouped &&
         groups.map((g) => {
           const groupRows = groupStarts(g.id); // top-level rows; workers nest under their lead, wherever the lead's category is
-          if (g.id === null && groupRows.length === 0) return null; // hide an empty Uncategorized bucket
+          const refs = groupRefs(g.id);
+          if (g.id === null && groupRows.length === 0 && refs.length === 0) return null; // hide an empty Uncategorized bucket
           const isColl = collapsed.has(g.key);
           return (
             <div
@@ -1476,9 +1492,21 @@ export function ChatSidebar({ activeSid }: { activeSid?: string }) {
                   } h-0.5 rounded-full bg-accent shadow-[0_0_4px_var(--color-accent)] z-10`}
                 />
               )}
-              {renderGroupHeader({ ...g, count: groupRows.length + (teamsOn ? groupRows.reduce((n, r) => n + descendants(r.id, teams).length, 0) : 0) }, isColl)}
+              {renderGroupHeader({ ...g, count: groupRows.length + refs.length + (teamsOn ? groupRows.reduce((n, r) => n + descendants(r.id, teams).length, 0) : 0) }, isColl)}
               {!isColl && flatOf(groupRows).map(({ row, depth }) => renderRow(row, g.id, depth))}
-              {!isColl && groupRows.length === 0 && (
+              {!isColl &&
+                refs.map(({ row, leader }) => (
+                  <button
+                    key={`ref-${row.id}`}
+                    data-testid={`category-ref-${row.id}`}
+                    onClick={() => openChat({ resume: row.id, cwd: row.cwd ?? undefined, title: row.title, mode: row.mode ?? undefined, agent: row.agent ?? undefined })}
+                    title={`${row.title} is filed in this category, but is shown under its leader “${leader.title}”`}
+                    className="w-full text-left pl-7 pr-3 py-1 text-[10px] mono text-muted/70 hover:text-ink truncate"
+                  >
+                    ↳ {row.title} <span className="opacity-60">· under {leader.title}</span>
+                  </button>
+                ))}
+              {!isColl && groupRows.length === 0 && refs.length === 0 && (
                 <div
                   onDragOver={() => setDragOverRow(null)}
                   className="px-3 py-2 text-[10px] mono text-muted/40 select-none"

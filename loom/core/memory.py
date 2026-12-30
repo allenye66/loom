@@ -27,11 +27,11 @@ import time
 import uuid
 from pathlib import Path
 
-from loom.core import registry, repos, sessions
+from loom.core import db, registry, repos, sessions
 from loom.core.config import LOOM_HOME, ensure_dirs
 
 CLAUDE_HOME = Path.home() / ".claude"
-REVIEW_PATH = LOOM_HOME / "memory_review.json"
+LEGACY_REVIEW_PATH = LOOM_HOME / "memory_review.json"  # the first version kept review marks here; imported into SQLite once (D50)
 TRASH_DIR = LOOM_HOME / "memory-trash"
 
 OLD_DAYS = 90  # a memory this long untouched is worth a second look
@@ -85,16 +85,49 @@ def _write_atomic(p: Path, data: str | bytes) -> None:
         raise
 
 
-def _review() -> dict:
-    d = _read_json(REVIEW_PATH, {})
-    d.setdefault("kept", {})
-    d.setdefault("first_seen", {})
-    return d
+_legacy_done = False
 
 
-def _save_review(d: dict) -> None:
-    ensure_dirs()
-    _write_atomic(REVIEW_PATH, json.dumps(d, indent=1, sort_keys=True))
+def _import_legacy() -> None:
+    """The first version of this feature kept its marks in memory_review.json; fold them into SQLite once and set the file aside."""
+    global _legacy_done
+    if _legacy_done:
+        return
+    _legacy_done = True
+    d = _read_json(LEGACY_REVIEW_PATH, None)
+    if not isinstance(d, dict):
+        return
+    with db.connect() as con:
+        for path, k in (d.get("kept") or {}).items():
+            con.execute("INSERT OR IGNORE INTO memory_kept (path, sha, at) VALUES (?,?,?)", (path, k.get("sha", ""), k.get("at", 0)))
+        for key, ts in (d.get("first_seen") or {}).items():
+            con.execute("INSERT OR IGNORE INTO memory_seen (dir_key, first_seen) VALUES (?,?)", (key, ts))
+    with contextlib.suppress(OSError):
+        LEGACY_REVIEW_PATH.rename(LEGACY_REVIEW_PATH.with_suffix(".json.migrated"))
+
+
+def _kept_all() -> dict[str, dict]:
+    _import_legacy()
+    with db.connect() as con:
+        return {r["path"]: {"sha": r["sha"], "at": r["at"]} for r in con.execute("SELECT * FROM memory_kept")}
+
+
+def _set_kept(path: str, sha: str | None) -> None:
+    """Mark a file kept (bound to `sha`), or clear the mark (None)."""
+    _import_legacy()
+    with db.connect() as con:
+        if sha is None:
+            con.execute("DELETE FROM memory_kept WHERE path = ?", (path,))
+        else:
+            con.execute("INSERT INTO memory_kept (path, sha, at) VALUES (?,?,?) ON CONFLICT(path) DO UPDATE SET sha = excluded.sha, at = excluded.at", (path, sha, time.time()))
+
+
+def _first_seen(key: str, now: float) -> float:
+    """When loom first looked at this memory dir ("new" means: written after that)."""
+    _import_legacy()
+    with db.connect() as con:
+        con.execute("INSERT OR IGNORE INTO memory_seen (dir_key, first_seen) VALUES (?,?)", (key, now))
+        return con.execute("SELECT first_seen FROM memory_seen WHERE dir_key = ?", (key,)).fetchone()["first_seen"]
 
 
 # ------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -248,7 +281,7 @@ def dead_refs(text: str, root: str | None) -> tuple[int, int]:
 # ------------------------------------------------------------------------------------------------------------------------------------------------------------------
 # the inventory
 # ------------------------------------------------------------------------------------------------------------------------------------------------------------------
-def _file_info(f: Path, indexed: set[str], root: str | None, rv: dict, first_seen: float, now: float) -> dict:
+def _file_info(f: Path, indexed: set[str], root: str | None, kept_all: dict, first_seen: float, now: float) -> dict:
     data = f.read_bytes()
     text = data.decode("utf-8", "replace")
     st = f.stat()
@@ -256,7 +289,7 @@ def _file_info(f: Path, indexed: set[str], root: str | None, rv: dict, first_see
     sha = sha_of(data)
     age = (now - st.st_mtime) / 86400
     cited, dead = dead_refs(text, root)
-    kept = rv["kept"].get(str(f))
+    kept = kept_all.get(str(f))
     kept_valid = bool(kept and kept.get("sha") == sha)
     flags = []
     if f.name not in indexed:
@@ -294,19 +327,14 @@ def inventory(scope_id: str) -> dict:
     md = Path(sc["memory_dir"]) if sc.get("memory_dir") else None
     idx_bytes = idx_lines = 0
     if md and md.is_dir():
-        with _lock:
-            rv = _review()
-            key = md.parent.name
-            if key not in rv["first_seen"]:
-                rv["first_seen"][key] = now  # "new" means: written after loom first looked at this project's memory
-                _save_review(rv)
-            first_seen = rv["first_seen"][key]
+        first_seen = _first_seen(md.parent.name, now)
+        kept_all = _kept_all()
         idx_path = md / "MEMORY.md"
         idx_text = idx_path.read_text(errors="replace") if idx_path.exists() else ""
         entries = index_entries(idx_text)
         idx_bytes, idx_lines = len(idx_text.encode()), len(idx_text.splitlines())
         indexed = {e["file"] for e in entries}
-        files = [_file_info(f, indexed, sc["root"], rv, first_seen, now) for f in sorted(md.glob("*.md")) if f.name != "MEMORY.md"]
+        files = [_file_info(f, indexed, sc["root"], kept_all, first_seen, now) for f in sorted(md.glob("*.md")) if f.name != "MEMORY.md"]
         names = {f["file"] for f in files}
         out["files"] = files
         out["index"] = {
@@ -411,13 +439,7 @@ def _require_memory_file(path: str) -> Path:
 
 def keep(path: str, on: bool = True) -> dict:
     p = _require_memory_file(path)
-    with _lock:
-        rv = _review()
-        if on:
-            rv["kept"][str(p)] = {"sha": sha_of(p.read_bytes()), "at": time.time()}
-        else:
-            rv["kept"].pop(str(p), None)
-        _save_review(rv)
+    _set_kept(str(p), sha_of(p.read_bytes()) if on else None)
     return {"kept": on}
 
 
@@ -456,9 +478,7 @@ def _move_out(path: str, kind: str) -> dict:
         d.mkdir(parents=True, exist_ok=True)
         shutil.move(str(p), str(d / p.name))
         (d / "meta.json").write_text(json.dumps({"orig": str(p), "kind": kind, "index_lines": removed, "at": time.time(), "name": p.name, "memory_dir": str(md)}))
-        rv = _review()
-        rv["kept"].pop(str(p), None)
-        _save_review(rv)
+        _set_kept(str(p), None)
     return {"trash_id": tid, "removed_index_lines": len(removed)}
 
 

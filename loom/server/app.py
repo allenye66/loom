@@ -21,6 +21,7 @@ from loom.server.guard import CORS_ORIGIN_REGEX, LoopbackOnlyMiddleware
 from loom.server.board_api import router as board_router
 from loom.server.inbox_api import router as inbox_router
 from loom.server.memory_api import router as memory_router
+from loom.server.self_api import router as self_router
 from loom.server.quotes_api import router as quotes_router
 
 DASHBOARD_DIST = Path(__file__).resolve().parents[2] / "dashboard" / "dist"
@@ -109,6 +110,7 @@ def create_app() -> FastAPI:
     app.include_router(board_router, prefix="/api")
     app.include_router(inbox_router, prefix="/api")
     app.include_router(memory_router, prefix="/api")
+    app.include_router(self_router, prefix="/api")
     app.include_router(quotes_router, prefix="/api")
 
     if DASHBOARD_DIST.exists():
