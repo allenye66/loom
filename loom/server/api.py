@@ -38,6 +38,7 @@ from loom.core import (
     manager,
     monitor,
     perf,
+    process,
     artifacts,
     prbranches,
     prlink,
@@ -50,6 +51,7 @@ from loom.core import (
     repos,
     sessions,
     setuprun,
+    sysstat,
     teams,
     terminals,
 )
@@ -103,6 +105,42 @@ def usage() -> dict:
         "model": model,
         "updated": mtime,
     }
+
+
+def _chat_titles():
+    """chat id → title as the sidebar shows it (the rule in sessions._merge), built on first use."""
+    titles: dict[str, str] = {}
+
+    def title(chat_id: str) -> str | None:
+        if not titles:
+            # A name the user or the agent gave wins, and covers a chat too new to have a transcript.
+            titles.update({cid: ov["name"] for cid, ov in sessions.overlay_all().items() if ov.get("name")})
+            for s in sessions.build_index():
+                titles.setdefault(s["id"], s.get("title") or (s.get("first_prompt") or "")[:64])
+        return titles.get(chat_id) or None
+
+    return title
+
+
+def _service_chats() -> dict[int, str]:
+    """dev-service pid → the chat its task belongs to. Only pids this loom run spawned: one read
+    back from the registry may since have been reused by an unrelated process."""
+    return {
+        svc.pid: task.chat_id
+        for task in registry.list_tasks()
+        if task.chat_id
+        for svc in task.services
+        if svc.pid and process.spawned_this_run(svc.pid)
+    }
+
+
+@router.get("/system")
+def system() -> dict:
+    """Machine vitals for the header chip (core/sysstat.py, D55): CPU busy %, memory used / swap /
+    pressure, disk free, and the memory held by each chat (its agent and helpers, and the dev
+    servers of its task), by loom's dev servers as a whole and by the biggest apps. Measured at
+    most once every few seconds however many tabs poll. `supported` is False off macOS."""
+    return sysstat.snapshot(_chat_titles(), _service_chats)
 
 
 # doctor shells out to `gh auth status` (up to a 10s network timeout) + `docker info` + several
