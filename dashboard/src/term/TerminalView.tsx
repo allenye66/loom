@@ -18,6 +18,7 @@ import { QaPanel } from '../qa/QaPanel';
 import { useQaPins, type QaPin } from '../qa/qaPins';
 import { useNote } from '../notes/notesStore';
 import { STATUS_TONE, StatusPanel } from '../status/StatusPanel';
+import { SystemChip } from '../system/SystemChip';
 import { UsageChip } from '../usage/UsageChip';
 import { MentionPicker } from './MentionPicker';
 import { ReloadMenu, type ReloadAsk } from './ReloadMenu';
@@ -957,6 +958,7 @@ export function TerminalView({
             )}
           </div>
           <div className="flex flex-wrap items-center justify-end gap-2 ml-auto max-w-full">
+            <SystemChip />
             <UsageChip />
             {resume && (
               <button

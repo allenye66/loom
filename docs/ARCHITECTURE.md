@@ -73,6 +73,7 @@ loom manages two things: **worktree tasks** (isolated dev/test stacks) and
 | `core/briefs.py` | **Status briefs**: compress a Claude transcript into a timeline (your messages incl. mid-turn `queued_command`s and question answers, agent prose, one line per tool call, computed idle gaps; tool outputs dropped), then one headless `claude -p --model haiku --no-session-persistence --json-schema` call → `~/.loom/briefs/<chat>.json` (brief + running cost). Refreshes only while the panel is open: on turn end (needs-you marker) or after 10 min of new work; ↻ forces. See D18. |
 | `core/github.py` | PR state via the `gh` CLI with a short TTL cache (`GET /api/chats/{id}/prs`); never raises (`unknown` when gh is missing/unauthed). `created_prs` decides which PRs a chat created (transcript sightings × tool windows × GitHub `createdAt`, D19). |
 | `core/perf.py` | Opt-in (`LOOM_PERF=1`) perf tracing to `~/.loom/perf.log`: slow requests + event-loop lag, for root-causing terminal lag. |
+| `core/sysstat.py` | **Machine vitals** (D55, macOS): CPU busy % (host tick deltas), memory as Activity Monitor counts it + swap + the kernel's pressure level (`vm_stat`, `sysctl`), disk free, and every process's `phys_footprint` (`proc_pid_rusage`) charged to a chat (walk up to its `pty_server` daemon → the agent side; a dev-service pid this run spawned → that chat's stack), to loom's other dev servers, or to its app. One measurement per 5 s serves every poller; imports no loom state. |
 
 ## Frontend code map (`dashboard/src/`)
 
@@ -100,6 +101,7 @@ loom manages two things: **worktree tasks** (isolated dev/test stacks) and
 | `components/ServiceLogsPanel.tsx` | Live FE/BE/test log drawer in the terminal chat (SSE follow, filter, resize, clear). |
 | `components/PrBadges.tsx` · `components/AgentIcon.tsx` | PR state badges (`GET /api/chats/{id}/prs`; `+ pr` pins, × hides via POST/DELETE) · claude/grok/codex icons. |
 | `usage/UsageChip.tsx` | Claude subscription usage (5 h / 7 d) in the chat header, from `GET /api/usage`. |
+| `system/SystemChip.tsx` | `cpu · mem · disk` in the chat header, color-coded, from `GET /api/system` (D55); its popover shows the three meters, what holds the memory (chats, dev servers, biggest apps) and the chats by memory with their dev servers counted in — click one to go to it. Hidden off macOS or against a server without the endpoint. |
 | `components/TasksView.tsx` · `TaskCard.tsx` · `ChatsView.tsx` | **Not mounted** — the old Tasks/Chats pages from before the sidebar-first shell; nothing imports them (`TaskCard` only via `TasksView`). |
 
 ## Data flows
@@ -244,7 +246,7 @@ into the system prompt. grok/codex have no such hook: they get the harness note 
 
 ## REST + WS endpoints (`server/api.py`)
 ```
-GET  /api/health, /api/doctor, /api/usage
+GET  /api/health, /api/doctor, /api/usage, /api/system
 GET/POST  /api/repos[?include_hidden] · PATCH /api/repos/{name} {hidden}
 GET/POST/DELETE  /api/tasks ;  POST /api/tasks/{id}/{start,stop,test} ;  GET /api/tasks/{id}/{test,logs,chat}
 GET  /api/tasks/{id}/logs?kind=  (efficient tail: backend|frontend|test|…)
